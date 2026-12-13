@@ -1,0 +1,241 @@
+"""
+試算表讀寫（主頁與匯入頁共用）
+"""
+
+import os
+import time
+from datetime import datetime
+
+import streamlit as st
+import gspread
+from gspread.exceptions import APIError
+from gspread.utils import rowcol_to_a1
+from google.oauth2.service_account import Credentials
+import pandas as pd
+
+import elo_core as core
+
+# ─── Google Sheets ───────────────────────────────────────────────────────────
+SCOPE = [
+    "https://spreadsheets.google.com/feeds",
+    "https://www.googleapis.com/auth/drive",
+]
+SHEET_PLAYERS = "Players"
+SHEET_HISTORY = "History"
+
+
+@st.cache_resource
+def get_gspread_client():
+    if os.path.exists("credentials.json"):
+        creds = Credentials.from_service_account_file("credentials.json", scopes=SCOPE)
+    else:
+        creds = Credentials.from_service_account_info(
+            dict(st.secrets["gcp_service_account"]), scopes=SCOPE
+        )
+    return gspread.authorize(creds)
+
+
+def open_spreadsheet():
+    client = get_gspread_client()
+    sid = st.secrets.get("spreadsheet_id", os.environ.get("SPREADSHEET_ID", ""))
+    if not sid:
+        st.error("❌ 請在 `.streamlit/secrets.toml` 中設定 `spreadsheet_id`")
+        st.stop()
+    return client.open_by_key(sid)
+
+
+def api_call_with_retry(func, *args, retries=4, **kwargs):
+    """遇到 API 速率限制時自動等待重試"""
+    for attempt in range(retries):
+        try:
+            return func(*args, **kwargs)
+        except APIError as e:
+            if attempt == retries - 1:
+                raise
+            wait = 2 ** attempt  # 1s, 2s, 4s, 8s
+            time.sleep(wait)
+
+
+PLAYER_EXTRA_COLS = ["類型", "隊別"]
+# History 原本 A–G 七欄（G 是輸入時間），新欄位接在後面，舊資料不受影響
+HISTORY_HEADERS = ["勝者號碼", "勝者姓名", "勝者舊分", "敗者號碼", "敗者姓名", "敗者舊分",
+                   "輸入時間", "對局週", "類型", "備註", "匯入鍵"]
+
+
+def load_players() -> pd.DataFrame:
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    records = api_call_with_retry(ws.get_all_records)
+    if not records:
+        return pd.DataFrame(columns=["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
+    df = pd.DataFrame(records)
+    df["號碼"] = df["號碼"].astype(int)
+    df["等級分"] = df["等級分"].astype(int)
+    for c in PLAYER_EXTRA_COLS:
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].fillna("").astype(str).str.strip()
+    return df
+
+
+def players_initialized(df: pd.DataFrame) -> bool:
+    """選手表是否已有「類型」資料（沒有的話，所有人照舊版規則加減分）"""
+    return "類型" in df.columns and (df["類型"] != "").any()
+
+
+def ensure_headers(ws, wanted: list):
+    """確保標題列含有 wanted 中的欄位（缺的補在最後），回傳 {欄名: 欄號(1-based)}"""
+    hdrs = api_call_with_retry(ws.row_values, 1)
+    changed = False
+    for name in wanted:
+        if name not in hdrs:
+            hdrs.append(name)
+            changed = True
+    if changed:
+        if ws.col_count < len(hdrs):
+            api_call_with_retry(ws.resize, cols=len(hdrs))
+        api_call_with_retry(ws.update, values=[hdrs], range_name=f"A1:{rowcol_to_a1(1, len(hdrs))}")
+    return {h: i + 1 for i, h in enumerate(hdrs) if h}
+
+
+# ─── 結算（一次讀、記憶體算、一次寫）─────────────────────────────────────────
+def _per_game(v, n):
+    return list(v) if isinstance(v, (list, tuple)) else [v] * n
+
+
+def settle_matches(pairs: list, week, game_type, notes=None, keys=None):
+    """
+    pairs: [(勝者號碼, 敗者號碼), ...] 依序結算。
+    week / game_type / notes / keys 可給單一值（整批共用）或與 pairs 等長的 list。
+    keys 是正式賽匯入用的去重鍵，寫進 History 的「匯入鍵」欄。
+    整批只讀 1 次選手表、寫 1 次 History、寫 1 次等級分欄，不再逐盤呼叫 API。
+    """
+    n = len(pairs)
+    weeks, gtypes = _per_game(week, n), _per_game(game_type, n)
+    notes, keys = _per_game(notes or "", n), _per_game(keys or "", n)
+    ss = open_spreadsheet()
+    players_ws = ss.worksheet(SHEET_PLAYERS)
+    history_ws = ss.worksheet(SHEET_HISTORY)
+
+    records = api_call_with_retry(players_ws.get_all_records)
+    df = pd.DataFrame(records)
+    df["號碼"] = df["號碼"].astype(int)
+    df["等級分"] = df["等級分"].astype(int)
+    types = df["類型"].astype(str).str.strip() if "類型" in df.columns else pd.Series([""] * len(df))
+
+    players = {
+        int(r["號碼"]): {"name": str(r["姓名"]), "rating": int(r["等級分"]), "type": types.iloc[i]}
+        for i, (_, r) in enumerate(df.iterrows())
+    }
+    try:
+        results = core.settle(players, pairs)
+    except (KeyError, ValueError) as e:
+        return False, [str(e)]
+
+    # 寫 History（一次）；新欄位依標題位置填，不假設固定欄號
+    cols = ensure_headers(history_ws, HISTORY_HEADERS[6:])
+    width = max(cols.values())
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    rows = []
+    for r, wk, gt, note, key in zip(results, weeks, gtypes, notes, keys):
+        row = [""] * width
+        row[:6] = [r["w"], r["w_name"], r["old_w"], r["l"], r["l_name"], r["old_l"]]
+        for name, val in [("輸入時間", ts), ("對局週", wk), ("類型", gt), ("備註", note), ("匯入鍵", key)]:
+            row[cols[name] - 1] = val
+        rows.append(row)
+    api_call_with_retry(history_ws.append_rows, rows, value_input_option="RAW")
+
+    # 寫等級分欄（一次，整欄覆寫）
+    hdrs = api_call_with_retry(players_ws.row_values, 1)
+    col = hdrs.index("等級分") + 1
+    new_col = [[players[int(n)]["rating"]] for n in df["號碼"]]
+    rng = f"{rowcol_to_a1(2, col)}:{rowcol_to_a1(len(df) + 1, col)}"
+    api_call_with_retry(players_ws.update, values=new_col, range_name=rng)
+
+    msgs = []
+    for r in results:
+        dw = r["new_w"] - r["old_w"]
+        dl = r["new_l"] - r["old_l"]
+        msgs.append(
+            f"**{r['w_name']}** {r['old_w']} → **{r['new_w']}** ({dw:+d})　｜　"
+            f"**{r['l_name']}** {r['old_l']} → **{r['new_l']}** ({dl:+d})"
+            + ("　⚓ 代號分數固定" if r["w_anchor"] or r["l_anchor"] else "")
+        )
+    return True, msgs
+
+
+# ─── 新增選手 ────────────────────────────────────────────────────────────────
+def add_player(name: str, rating: int, ptype: str, team: str):
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    cols = ensure_headers(ws, ["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
+    records = api_call_with_retry(ws.get_all_records)
+    names = {str(r["姓名"]).strip() for r in records}
+    if name in names:
+        return False, f"「{name}」已經在名單裡了"
+    num = max([int(r["號碼"]) for r in records] or [0]) + 1
+    row = [""] * max(cols.values())
+    row[cols["號碼"] - 1] = num
+    row[cols["姓名"] - 1] = name
+    row[cols["等級分"] - 1] = int(rating)
+    row[cols["類型"] - 1] = ptype
+    row[cols["隊別"] - 1] = team
+    api_call_with_retry(ws.append_row, row, value_input_option="USER_ENTERED")
+    return True, f"已新增 {num:02d} - {name}（{ptype}，{rating} 分）"
+
+
+def add_players(new_rows: list):
+    """
+    一次新增多位選手。new_rows: [{"姓名","等級分","類型","隊別"}]
+    已存在的名字自動略過。回傳 {姓名: 號碼}（含原本就存在的）
+    """
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    extra = ["定分依據"] if any(p.get("定分依據") for p in new_rows) else []
+    cols = ensure_headers(ws, ["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS + extra)
+    records = api_call_with_retry(ws.get_all_records)
+    name_to_num = {str(r["姓名"]).strip(): int(r["號碼"]) for r in records}
+    num = max(name_to_num.values() or [0])
+    rows = []
+    for p in new_rows:
+        nm = str(p["姓名"]).strip()
+        if not nm or nm in name_to_num:
+            continue
+        num += 1
+        name_to_num[nm] = num
+        row = [""] * max(cols.values())
+        row[cols["號碼"] - 1] = num
+        row[cols["姓名"] - 1] = nm
+        row[cols["等級分"] - 1] = int(p["等級分"])
+        row[cols["類型"] - 1] = p.get("類型", core.TYPE_OPP)
+        row[cols["隊別"] - 1] = p.get("隊別", "")
+        if "定分依據" in cols:
+            row[cols["定分依據"] - 1] = p.get("定分依據", "")
+        rows.append(row)
+    if rows:
+        api_call_with_retry(ws.append_rows, rows, value_input_option="RAW")
+    return name_to_num
+
+
+def load_history_raw() -> list:
+    """History 全部列（含標題），給匯入去重用"""
+    ws = open_spreadsheet().worksheet(SHEET_HISTORY)
+    return api_call_with_retry(ws.get_all_values)
+
+
+# ─── 選手表初始化（補「類型」「隊別」欄）────────────────────────────────────
+def apply_init(rows: list):
+    """rows: [{"號碼","姓名","類型","隊別","建議等級分"}]，依號碼寫回"""
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    cols = ensure_headers(ws, ["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
+    records = api_call_with_retry(ws.get_all_records)
+    by_num = {int(r["號碼"]): r for r in rows}
+    n = len(records)
+    for field in ["類型", "隊別"]:
+        c = cols[field]
+        vals = [[by_num.get(int(r["號碼"]), {}).get(field, r.get(field, ""))] for r in records]
+        api_call_with_retry(ws.update, values=vals,
+                            range_name=f"{rowcol_to_a1(2, c)}:{rowcol_to_a1(n + 1, c)}")
+    # 等級分只改「表上有改動」的那幾格，其他人保留試算表當下的值（避免蓋掉剛結算的分數）
+    c = cols["等級分"]
+    for i, r in enumerate(records):
+        s = by_num.get(int(r["號碼"]))
+        if s and int(s["建議等級分"]) != int(s["目前等級分"]):
+            api_call_with_retry(ws.update_cell, i + 2, c, int(s["建議等級分"]))

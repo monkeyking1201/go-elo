@@ -132,3 +132,43 @@ def last_monday(today: date = None) -> date:
     """上週一（週一輸入上週成績時的預設對局週）"""
     today = today or date.today()
     return today - timedelta(days=today.weekday() + 7)
+
+
+def week_monday(d: date) -> date:
+    """d 所在那週的週一"""
+    return d - timedelta(days=d.weekday())
+
+
+def anchor_report(rows: list, types: dict, names: dict, ratings: dict) -> list:
+    """
+    代號監控（Muse 稽核意見）：逐代號統計
+      盤數、代號實際勝率 vs 預期勝率、固定分數後對系統的淨注入點數。
+    rows: [{"w","l","old_w","old_l","fixed"}]；fixed=True 表示這盤是代號固定以後結算的
+    淨注入 > 0：對手方從代號身上淨拿走分數（代號可能被高估，名義分偏高）
+    """
+    import math
+    out = {}
+    for r in rows:
+        for side, other, a_won in (("w", "l", True), ("l", "w", False)):
+            a = r[side]
+            if types.get(a) != TYPE_ANCHOR:
+                continue
+            o = out.setdefault(a, {"n": 0, "act": 0.0, "exp": 0.0, "inj": 0, "n_fixed": 0})
+            ra, ro = r[f"old_{side}"], r[f"old_{other}"]
+            o["n"] += 1
+            o["act"] += 1 if a_won else 0
+            o["exp"] += expected(ra, ro)
+            if r.get("fixed"):
+                d = elo_delta(r["old_w"], r["old_l"])
+                o["inj"] += -d if a_won else d
+                o["n_fixed"] += 1
+    rep = []
+    for a, o in out.items():
+        act, exp = o["act"] / o["n"], o["exp"] / o["n"]
+        perf = None
+        if o["n"] >= 10 and 0 < act < 1:
+            perf = round(ratings[a] + 400 * (math.log10(act / (1 - act)) - math.log10(exp / (1 - exp))))
+        rep.append({"號碼": a, "代號": names[a], "名義分": ratings[a], "盤數": o["n"],
+                    "代號實際勝率": act, "預期勝率": exp, "表現分估計": perf,
+                    "固定後盤數": o["n_fixed"], "固定後淨注入": o["inj"]})
+    return sorted(rep, key=lambda x: -x["盤數"])
