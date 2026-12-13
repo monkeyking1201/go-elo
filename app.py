@@ -12,6 +12,9 @@ import gspread
 from gspread.exceptions import APIError
 from google.oauth2.service_account import Credentials
 import pandas as pd
+from gspread.utils import rowcol_to_a1
+
+import elo_core as core
 
 # ─── 頁面設定（wide 模式釋放橫向空間）───────────────────────────────────────
 st.set_page_config(
@@ -215,26 +218,54 @@ def api_call_with_retry(func, *args, retries=4, **kwargs):
             time.sleep(wait)
 
 
+PLAYER_EXTRA_COLS = ["類型", "隊別"]
+# History 原本 A–G 七欄（G 是輸入時間），新欄位接在後面，舊資料不受影響
+HISTORY_HEADERS = ["勝者號碼", "勝者姓名", "勝者舊分", "敗者號碼", "敗者姓名", "敗者舊分",
+                   "輸入時間", "對局週", "類型", "備註"]
+
+
 def load_players() -> pd.DataFrame:
     ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
     records = api_call_with_retry(ws.get_all_records)
     if not records:
-        return pd.DataFrame(columns=["號碼", "姓名", "等級分"])
+        return pd.DataFrame(columns=["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
     df = pd.DataFrame(records)
     df["號碼"] = df["號碼"].astype(int)
     df["等級分"] = df["等級分"].astype(int)
+    for c in PLAYER_EXTRA_COLS:
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].fillna("").astype(str).str.strip()
     return df
 
 
-# ─── Elo ────────────────────────────────────────────────────────────────────
-def calculate_elo(r_w: int, r_l: int, k: int = 16):
-    e_w = 1 / (1 + 10 ** ((r_l - r_w) / 400))
-    delta = round(k * (1 - e_w))
-    return r_w + delta, r_l - delta, delta
+def players_initialized(df: pd.DataFrame) -> bool:
+    """選手表是否已有「類型」資料（沒有的話，所有人照舊版規則加減分）"""
+    return "類型" in df.columns and (df["類型"] != "").any()
 
 
-# ─── 結算 ────────────────────────────────────────────────────────────────────
-def update_match(winner_num: int, loser_num: int):
+def ensure_headers(ws, wanted: list):
+    """確保標題列含有 wanted 中的欄位（缺的補在最後），回傳 {欄名: 欄號(1-based)}"""
+    hdrs = api_call_with_retry(ws.row_values, 1)
+    changed = False
+    for name in wanted:
+        if name not in hdrs:
+            hdrs.append(name)
+            changed = True
+    if changed:
+        if ws.col_count < len(hdrs):
+            api_call_with_retry(ws.resize, cols=len(hdrs))
+        api_call_with_retry(ws.update, values=[hdrs], range_name=f"A1:{rowcol_to_a1(1, len(hdrs))}")
+    return {h: i + 1 for i, h in enumerate(hdrs) if h}
+
+
+# ─── 結算（一次讀、記憶體算、一次寫）─────────────────────────────────────────
+def settle_matches(pairs: list, week: str, game_type: str, notes: list = None):
+    """
+    pairs: [(勝者號碼, 敗者號碼), ...] 依序結算。
+    整批只讀 1 次選手表、寫 1 次 History、寫 1 次等級分欄，不再逐盤呼叫 API。
+    """
+    notes = notes or [""] * len(pairs)
     ss = open_spreadsheet()
     players_ws = ss.worksheet(SHEET_PLAYERS)
     history_ws = ss.worksheet(SHEET_HISTORY)
@@ -243,27 +274,75 @@ def update_match(winner_num: int, loser_num: int):
     df = pd.DataFrame(records)
     df["號碼"] = df["號碼"].astype(int)
     df["等級分"] = df["等級分"].astype(int)
+    types = df["類型"].astype(str).str.strip() if "類型" in df.columns else pd.Series([""] * len(df))
 
-    w_rows = df[df["號碼"] == winner_num]
-    l_rows = df[df["號碼"] == loser_num]
-    if w_rows.empty:
-        return False, f"找不到號碼 {winner_num}"
-    if l_rows.empty:
-        return False, f"找不到號碼 {loser_num}"
+    players = {
+        int(r["號碼"]): {"name": str(r["姓名"]), "rating": int(r["等級分"]), "type": types.iloc[i]}
+        for i, (_, r) in enumerate(df.iterrows())
+    }
+    try:
+        results = core.settle(players, pairs)
+    except (KeyError, ValueError) as e:
+        return False, [str(e)]
 
-    w, l = w_rows.iloc[0], l_rows.iloc[0]
-    r_w, r_l = int(w["等級分"]), int(l["等級分"])
-    new_r_w, new_r_l, delta = calculate_elo(r_w, r_l)
+    # 寫 History（一次）
+    ensure_headers(history_ws, HISTORY_HEADERS[6:])
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    rows = [[r["w"], r["w_name"], r["old_w"], r["l"], r["l_name"], r["old_l"], ts, week, game_type, note]
+            for r, note in zip(results, notes)]
+    api_call_with_retry(history_ws.append_rows, rows, value_input_option="USER_ENTERED")
 
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    api_call_with_retry(history_ws.append_row, [winner_num, str(w["姓名"]), r_w, loser_num, str(l["姓名"]), r_l, timestamp])
-    api_call_with_retry(players_ws.update_cell, w_rows.index[0] + 2, 3, new_r_w)
-    api_call_with_retry(players_ws.update_cell, l_rows.index[0] + 2, 3, new_r_l)
+    # 寫等級分欄（一次，整欄覆寫）
+    hdrs = api_call_with_retry(players_ws.row_values, 1)
+    col = hdrs.index("等級分") + 1
+    new_col = [[players[int(n)]["rating"]] for n in df["號碼"]]
+    rng = f"{rowcol_to_a1(2, col)}:{rowcol_to_a1(len(df) + 1, col)}"
+    api_call_with_retry(players_ws.update, values=new_col, range_name=rng)
 
-    return True, (
-        f"✅ **{w['姓名']}** {r_w} → **{new_r_w}** (+{delta})　｜　"
-        f"**{l['姓名']}** {r_l} → **{new_r_l}** (-{delta})"
-    )
+    msgs = []
+    for r in results:
+        dw = r["new_w"] - r["old_w"]
+        dl = r["new_l"] - r["old_l"]
+        msgs.append(
+            f"**{r['w_name']}** {r['old_w']} → **{r['new_w']}** ({dw:+d})　｜　"
+            f"**{r['l_name']}** {r['old_l']} → **{r['new_l']}** ({dl:+d})"
+            + ("　⚓ 代號分數固定" if r["w_anchor"] or r["l_anchor"] else "")
+        )
+    return True, msgs
+
+
+# ─── 新增選手 ────────────────────────────────────────────────────────────────
+def add_player(name: str, rating: int, ptype: str, team: str):
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    cols = ensure_headers(ws, ["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
+    records = api_call_with_retry(ws.get_all_records)
+    names = {str(r["姓名"]).strip() for r in records}
+    if name in names:
+        return False, f"「{name}」已經在名單裡了"
+    num = max([int(r["號碼"]) for r in records] or [0]) + 1
+    row = [""] * max(cols.values())
+    row[cols["號碼"] - 1] = num
+    row[cols["姓名"] - 1] = name
+    row[cols["等級分"] - 1] = int(rating)
+    row[cols["類型"] - 1] = ptype
+    row[cols["隊別"] - 1] = team
+    api_call_with_retry(ws.append_row, row, value_input_option="USER_ENTERED")
+    return True, f"已新增 {num:02d} - {name}（{ptype}，{rating} 分）"
+
+
+# ─── 選手表初始化（補「類型」「隊別」欄）────────────────────────────────────
+def apply_init(rows: list):
+    """rows: [{"號碼","姓名","類型","隊別","建議等級分"}]，依號碼寫回"""
+    ws = open_spreadsheet().worksheet(SHEET_PLAYERS)
+    cols = ensure_headers(ws, ["號碼", "姓名", "等級分"] + PLAYER_EXTRA_COLS)
+    records = api_call_with_retry(ws.get_all_records)
+    by_num = {int(r["號碼"]): r for r in rows}
+    n = len(records)
+    for field, key in [("類型", "類型"), ("隊別", "隊別"), ("等級分", "建議等級分")]:
+        c = cols[field]
+        vals = [[by_num.get(int(r["號碼"]), {}).get(key, r.get(field, ""))] for r in records]
+        api_call_with_retry(ws.update, values=vals,
+                            range_name=f"{rowcol_to_a1(2, c)}:{rowcol_to_a1(n + 1, c)}")
 
 
 # ─── 復原 ────────────────────────────────────────────────────────────────────
@@ -393,10 +472,10 @@ st.caption("戰情儀表板　｜　Elo K=16")
 
 # 載入選手
 df_all = load_players()
-player_opts = [
-    f"{int(row['號碼']):02d} - {row['姓名']}"
-    for _, row in df_all.sort_values("號碼").iterrows()
-]
+initialized = players_initialized(df_all)
+ordered = core.option_order(df_all.to_dict("records"))
+player_opts = [core.option_label(p) for p in ordered]
+TYPE_BY_NUM = {int(p["號碼"]): (p.get("類型") or "") for p in ordered}
 
 winner_opts = [None] + player_opts
 loser_opts  = [None] + player_opts
@@ -404,6 +483,36 @@ loser_opts  = [None] + player_opts
 def fmt_w(x): return "── 請選擇勝者 ──" if x is None else x
 def fmt_l(x): return "── 請選擇敗者 ──" if x is None else x
 def parse_num(opt: str) -> int: return int(opt.split(" - ")[0])
+def is_anchor(opt) -> bool: return opt is not None and TYPE_BY_NUM.get(parse_num(opt)) == core.TYPE_ANCHOR
+
+
+def show_results(ok, msgs):
+    if ok:
+        st.success(f"✅ 完成 {len(msgs)} 筆")
+        for m in msgs:
+            st.markdown(f"- {m}")
+    else:
+        for m in msgs:
+            st.error(f"⚠️ {m}")
+
+
+# ── 結算結果在 rerun 後仍顯示 ──
+if "last_result" in st.session_state:
+    show_results(*st.session_state.pop("last_result"))
+
+if not initialized:
+    st.warning("⚙️ 選手表還沒有「類型」欄，代號選手目前仍會浮動。請到頁面最下方「系統設定」完成初始化。")
+
+# ── 這批對局的共同資訊 ──
+mc1, mc2, mc3 = st.columns([1, 1, 2])
+with mc1:
+    week_sel = st.date_input("📅 對局週（填該週週一）", value=core.last_monday(), key="week_sel")
+with mc2:
+    gtype_sel = st.selectbox("🏷 類型", core.GAME_TYPES, index=0, key="gtype_sel")
+with mc3:
+    st.markdown("<br>", unsafe_allow_html=True)
+    st.caption("💡 選單點開後直接打字就能搜尋（例：打「林君」）。隊員排最前面，⚓ 是固定分數的代號。")
+WEEK_STR = week_sel.isoformat()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -425,6 +534,10 @@ with col_left:
         loser_sel = st.selectbox(
             "❌ 敗者", loser_opts, format_func=fmt_l, index=0, key="single_loser"
         )
+    single_note = ""
+    if is_anchor(winner_sel) or is_anchor(loser_sel):
+        single_note = st.text_input("對手真名（選填）", key="single_note",
+                                    placeholder="例：李軒豪。不填也可以")
 
     st.markdown("<br>", unsafe_allow_html=True)
     settle = st.button("⚡ 結算", type="primary", use_container_width=True, key="btn_settle")
@@ -448,10 +561,13 @@ with col_left:
             st.error("⚠️ 勝者與敗者不能是同一人！")
         else:
             with st.spinner("更新中…"):
-                ok, msg = update_match(parse_num(winner_sel), parse_num(loser_sel))
-            (st.success if ok else st.error)(msg)
+                ok, msgs = settle_matches([(parse_num(winner_sel), parse_num(loser_sel))],
+                                          WEEK_STR, gtype_sel, [single_note.strip()])
+            st.session_state["last_result"] = (ok, msgs)
             if ok:
-                st.rerun()
+                for k in ["single_winner", "single_loser", "single_note"]:
+                    st.session_state.pop(k, None)
+            st.rerun()
 
     if undo:
         with st.spinner("復原中…"):
@@ -465,10 +581,15 @@ with col_left:
 with col_right:
     st.markdown('<div class="panel">', unsafe_allow_html=True)
     st.markdown("### 📋 批次輸入")
-    st.caption("空白行自動略過，依上到下順序依序結算。")
+    st.caption("空白行自動略過，依上到下順序結算。整批一次寫入，不用再等。")
 
     if "batch_rows" not in st.session_state:
-        st.session_state.batch_rows = 4
+        st.session_state.batch_rows = 6
+
+    def clear_batch():
+        for i in range(60):
+            for p in ("bw_", "bl_", "bn_"):
+                st.session_state.pop(f"{p}{i}", None)
 
     ca, cb = st.columns(2)
     with ca:
@@ -477,60 +598,82 @@ with col_right:
             st.rerun()
     with cb:
         if st.button("🗑 清除所有行", use_container_width=True):
-            st.session_state.batch_rows = 4
-            for i in range(50):
-                st.session_state.pop(f"bw_{i}", None)
-                st.session_state.pop(f"bl_{i}", None)
+            st.session_state.batch_rows = 6
+            clear_batch()
             st.rerun()
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    batch_pairs = []
+    batch_rows = []
     for i in range(st.session_state.batch_rows):
         r1, r2 = st.columns(2)
         with r1:
             bw = st.selectbox(f"🏆 勝者 {i+1}", winner_opts, format_func=fmt_w, index=0, key=f"bw_{i}")
         with r2:
             bl = st.selectbox(f"❌ 敗者 {i+1}", loser_opts, format_func=fmt_l, index=0, key=f"bl_{i}")
-        batch_pairs.append((bw, bl))
+        note = ""
+        if is_anchor(bw) or is_anchor(bl):
+            note = st.text_input(f"第 {i+1} 行 對手真名（選填）", key=f"bn_{i}")
+        batch_rows.append((bw, bl, note))
 
     st.markdown("<br>", unsafe_allow_html=True)
 
     if st.button("⚡ 批次結算", type="primary", use_container_width=True):
-        valid = [(w, l) for w, l in batch_pairs if w is not None or l is not None]
-        if not valid:
+        filled = [(i, w, l, n) for i, (w, l, n) in enumerate(batch_rows) if w is not None or l is not None]
+        errs = []
+        for i, w, l, _ in filled:
+            if w is None:
+                errs.append(f"第 {i+1} 行：未選擇勝者")
+            elif l is None:
+                errs.append(f"第 {i+1} 行：未選擇敗者")
+            elif w == l:
+                errs.append(f"第 {i+1} 行：勝敗同一人（{w}）")
+        if not filled:
             st.warning("⚠️ 請至少填寫一行")
+        elif errs:
+            # 有任何一行不完整就整批不送，避免只結算一半
+            st.error("⚠️ 以下幾行要先修正，整批都還沒結算：")
+            for e in errs:
+                st.markdown(f"- {e}")
         else:
-            ok_msgs, err_msgs = [], []
-            prog = st.progress(0)
-            for i, (ws, ls) in enumerate(valid):
-                label = f"第 {i+1} 行"
-                if ws is None:
-                    err_msgs.append(f"{label}：未選擇勝者")
-                elif ls is None:
-                    err_msgs.append(f"{label}：未選擇敗者")
-                elif ws == ls:
-                    err_msgs.append(f"{label}：勝敗同一人（{ws}）")
-                else:
-                    ok, msg = update_match(parse_num(ws), parse_num(ls))
-                    (ok_msgs if ok else err_msgs).append(f"{label}：{msg}")
-                time.sleep(1.2)  # 避免觸發 Google API 速率限制
-                prog.progress((i + 1) / len(valid))
-            prog.empty()
-            if ok_msgs:
-                st.success(f"✅ 完成 {len(ok_msgs)} 筆")
-                for m in ok_msgs:
-                    st.markdown(f"- {m}")
-            if err_msgs:
-                st.error(f"⚠️ {len(err_msgs)} 筆有問題")
-                for m in err_msgs:
-                    st.markdown(f"- {m}")
-            if ok_msgs:
-                st.rerun()
+            with st.spinner(f"結算 {len(filled)} 盤…"):
+                ok, msgs = settle_matches(
+                    [(parse_num(w), parse_num(l)) for _, w, l, _ in filled],
+                    WEEK_STR, gtype_sel, [n.strip() for *_, n in filled],
+                )
+            st.session_state["last_result"] = (ok, msgs)
+            if ok:
+                clear_batch()
+            st.rerun()
 
     st.markdown('</div>', unsafe_allow_html=True)
 
 
+# ── 新增選手 ───────────────────────────────────────────────
+with st.expander("➕ 新增選手（不用再開試算表）"):
+    na1, na2, na3, na4 = st.columns([2, 1, 1, 1])
+    with na1:
+        np_name = st.text_input("姓名", key="np_name", placeholder="例：林立祥，或「三千七星中國」")
+    with na2:
+        np_rating = st.number_input("等級分", 1500, 4500, 3000, 10, key="np_rating")
+    with na3:
+        np_type = st.selectbox("類型", core.PLAYER_TYPES, index=1, key="np_type",
+                               help="代號：分數固定不動的記錄標的")
+    with na4:
+        np_team = st.selectbox("隊別", ["", core.TEAM_ELITE, core.TEAM_NEW], key="np_team",
+                               format_func=lambda x: x or "（無）")
+    if st.button("💾 新增", key="btn_add_player"):
+        nm = np_name.strip()
+        if not nm:
+            st.error("請填姓名")
+        else:
+            ok, msg = add_player(nm, int(np_rating), np_type, np_team)
+            if ok:
+                st.session_state["last_result"] = (True, [msg])
+                st.session_state.pop("np_name", None)
+                st.rerun()
+            else:
+                st.error(msg)
 # ══════════════════════════════════════════════════════════════
 #  下半部：選手名單（HTML 表格，置中 820px，斑馬紋 + Hover）
 # ══════════════════════════════════════════════════════════════
@@ -590,6 +733,12 @@ def build_table(df: pd.DataFrame, show_rank: bool = False) -> str:
 if df_all.empty:
     st.info("📭 尚無選手資料")
 else:
+    def team_df(team, legacy_nums):
+        """有「隊別」欄就照欄位；整欄都空白時退回舊版號碼名單"""
+        if (df_all["隊別"] != "").any():
+            return df_all[df_all["隊別"] == team]
+        return df_all[df_all["號碼"].isin(legacy_nums)]
+
     tab_num, tab_rank, tab_elite, tab_new, tab_stats = st.tabs(["🔢 號碼排序", "🏅 英雄榜排名", "🥇 菁英隊英雄榜", "🌟 新銳隊英雄榜", "📊 選手近況"])
 
     with tab_num:
@@ -602,25 +751,23 @@ else:
         st.html(build_table(df_r, show_rank=True))
 
     with tab_elite:
-        ELITE_TEAM = [1, 2, 3, 4, 5, 6, 7, 8, 9]
         df_elite = (
-            df_all[df_all["號碼"].isin(ELITE_TEAM)]
+            team_df(core.TEAM_ELITE, core.LEGACY_ELITE)
             .sort_values("等級分", ascending=False)
             .reset_index(drop=True)
         )
         df_elite.insert(0, "排名", range(1, len(df_elite) + 1))
-        st.caption("菁英隊：1–9 號選手，依等級分排名")
+        st.caption("菁英隊：選手表「隊別」為菁英的選手，依等級分排名")
         st.html(build_table(df_elite, show_rank=True))
 
     with tab_new:
-        NEW_TEAM = [10, 11, 12, 13, 14, 15, 16, 17, 43]
         df_new = (
-            df_all[df_all["號碼"].isin(NEW_TEAM)]
+            team_df(core.TEAM_NEW, core.LEGACY_NEW)
             .sort_values("等級分", ascending=False)
             .reset_index(drop=True)
         )
         df_new.insert(0, "排名", range(1, len(df_new) + 1))
-        st.caption("新銳隊：10–17 號選手，依等級分排名")
+        st.caption("新銳隊：選手表「隊別」為新銳的選手，依等級分排名")
         st.html(build_table(df_new, show_rank=True))
 
     with tab_stats:
@@ -629,7 +776,7 @@ else:
 
         if st.button("🔍 分析", key="btn_stats"):
             player_num  = parse_num(stats_sel)
-            player_name = stats_sel.split(" - ")[1]
+            player_name = str(df_all.loc[df_all["號碼"] == player_num, "姓名"].iloc[0])
 
             with st.spinner("讀取對局紀錄…"):
                 df_hist = load_history()
@@ -690,3 +837,41 @@ else:
                         + '<th style="text-align:center;width:15%">分數變化</th>'
                         + "</tr></thead><tbody>" + rows_html + "</tbody></table></div>"
                     )
+
+
+# ══════════════════════════════════════════════════════════════
+#  系統設定：選手表初始化（補「類型」「隊別」，代號校正回名義分數）
+# ══════════════════════════════════════════════════════════════
+st.markdown("---")
+with st.expander("⚙️ 系統設定：選手類型初始化", expanded=not initialized):
+    st.caption(
+        "系統依目前名單自動建議每個人的類型。**代號**的分數會固定不動；"
+        "名稱帶分數的代號（如「三千二星中國」）會校正回名義分數。"
+        "下表可以直接改，確認後按「套用」才會寫入試算表。"
+    )
+    base = df_all.to_dict("records")
+    sugg = pd.DataFrame(core.suggest_rows(base))
+    if initialized:
+        # 已初始化：以試算表現有值為準，只供檢視與修改
+        cur = df_all.set_index("號碼")
+        sugg["類型"] = sugg["號碼"].map(cur["類型"]).replace("", core.TYPE_OPP)
+        sugg["隊別"] = sugg["號碼"].map(cur["隊別"])
+        sugg["建議等級分"] = sugg["目前等級分"]
+    edited = st.data_editor(
+        sugg, hide_index=True, use_container_width=True, key="init_editor",
+        disabled=["號碼", "姓名", "目前等級分"],
+        column_config={
+            "類型": st.column_config.SelectboxColumn(options=core.PLAYER_TYPES, required=True),
+            "隊別": st.column_config.SelectboxColumn(options=["", core.TEAM_ELITE, core.TEAM_NEW]),
+            "建議等級分": st.column_config.NumberColumn("寫入等級分", step=1),
+        },
+    )
+    changed = edited[edited["建議等級分"] != edited["目前等級分"]]
+    if len(changed):
+        st.caption("會改分數的選手：" + "、".join(
+            f"{r['姓名']} {r['目前等級分']}→{r['建議等級分']}" for _, r in changed.iterrows()))
+    if st.button("✅ 套用到試算表", key="btn_apply_init"):
+        with st.spinner("寫入中…"):
+            apply_init(edited.to_dict("records"))
+        st.session_state["last_result"] = (True, [f"已更新 {len(edited)} 位選手的類型與隊別"])
+        st.rerun()
