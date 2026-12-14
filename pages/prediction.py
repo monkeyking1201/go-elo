@@ -13,6 +13,7 @@ import pandas as pd
 
 import goratings as gr
 import batch_core as bc
+import predict_model as pm
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -48,7 +49,8 @@ MATCH_HDRS    = [
     "my_prediction","actual_result","created_at",
     "taiwan_birth_year","opp_birth_year",   # 新增，放最後
     "my_prob","pre_game","start_time",      # 五檔信心（台灣選手勝率）、是否賽前預測、開賽時間
-    "category","rating_correction","source",# 國內／國際、預測時的校正分數、怎麼進來的（手動／批次）
+    "category","rating_correction","source",# 國內／國際／觀察、預測時的校正分數、怎麼進來的（手動／批次）
+    "claude_prob","muse_prob","model_version","locked_at",  # AI 預測比賽：Claude 模型、Muse 判斷（都是我方／甲方勝率%）
 ]
 CONF_LEVELS = [(15, "對手穩勝"), (35, "對手偏勝"), (50, "五五波"), (65, "台灣偏勝"), (85, "台灣穩勝")]
 SETTINGS_HDRS    = ["key","value"]
@@ -131,7 +133,8 @@ def load_matches():
             r[k] = int(r.get(k) or 0)
         r["category"] = str(r.get("category") or "").strip() or ("國內" if r.get("opp_nationality") == "台灣" else "國際")
         # 五檔信心：舊紀錄沒有 → None（不算 Brier，只算命中率）
-        r["my_prob"] = float(r["my_prob"]) if str(r.get("my_prob", "")).strip() not in ("", "None") else None
+        for k in ("my_prob", "claude_prob", "muse_prob"):
+            r[k] = float(r[k]) if str(r.get(k, "")).strip() not in ("", "None") else None
         # 是否賽前預測：舊紀錄只有日期，「建立日早於對局日」才算賽前；同一天的分不清賽前賽後，不列入比較
         pg = str(r.get("pre_game", "")).strip().upper()
         r["pre_game"] = (pg == "TRUE") if pg in ("TRUE", "FALSE") else str(r.get("created_at", ""))[:10] < str(r.get("date", ""))
@@ -423,8 +426,9 @@ with tab_batch:
     if "batch_msg" in st.session_state:
         st.success(st.session_state.pop("batch_msg"))
     st.markdown("#### 📥 批次新增預測")
-    st.caption("每行一盤：日期｜賽事｜我方選手｜對手｜讀秒制（選填，預設慢棋）｜開賽時間（選填，預設 12:00）。"
-               "系統自動找選手、算勝率並鎖定存檔；國際賽在預測時加上校正分數。")
+    st.caption("每行一盤：日期｜賽事｜我方（甲方）｜對手（乙方）｜讀秒制（選填，預設慢棋）｜開賽時間（選填，預設 12:00）｜Muse 給甲方的勝率（選填）。"
+               "有台灣選手的，台灣選手當我方；兩邊都是外國選手的記為「觀察組」，用 goratings 原始分。"
+               "系統自動算 Elo 與 Claude 模型勝率，連同 Muse 的勝率一起鎖定存檔。")
     batch_text = st.text_area("賽程", key="batch_text", height=180,
                               placeholder="2026-12-21｜霸王賽循環圈第1輪｜陳映嘉｜陳威廷｜慢棋｜10:00\n12/18｜棋仙戰32強｜許皓鋐｜一力遼")
     if batch_text.strip():
@@ -445,19 +449,24 @@ with tab_batch:
             base_p, adj_p = calc_win_prob(r["me_rating"], r["opp_rating"] + r["corr"], r["opp_est"], settings=settings)
             r["base_p"], r["adj_p"] = base_p, adj_p
             r["pre"] = bc.is_pre_game(r["date"], r["start"], now)
+            r["claude_p"] = pm.claude_prob(adj_p)
             preview.append({"行": r["line"], "狀態": "✅" + ("" if r["pre"] else "（已過開賽時間：記為賽後補登）"),
-                            "日期": r["date"].isoformat(), "賽事": r["event"], "我方": f"{r['me_name']} {r['me_rating']}",
-                            "對手": f"{r['opp_name']} {r['opp_rating']}" + (f"（+{r['corr']} 校正）" if r["corr"] else ""),
-                            "來源": r["opp_source"], "類別": r["category"], "勝率": f"{adj_p}%"})
+                            "日期": r["date"].isoformat(), "賽事": r["event"], "我方／甲方": f"{r['me_name']} {r['me_rating']}",
+                            "對手／乙方": f"{r['opp_name']} {r['opp_rating']}" + (f"（+{r['corr']} 校正）" if r["corr"] else ""),
+                            "來源": r["opp_source"], "類別": r["category"], "Elo": f"{adj_p}%",
+                            "Claude": f"{r['claude_p']}%", "Muse": f"{r['muse']:g}%" if r.get("muse") is not None else "—"})
         st.dataframe(pd.DataFrame(preview), hide_index=True, use_container_width=True)
         st.caption(f"國際賽校正：外國對手 +{corr}（用 {len(corr_pairs)} 位兩邊都有的台灣選手取中位數，只用在預測，等級分不變）")
         ok_rows = [r for r in rows if not r["error"]]
         if ok_rows and st.button(f"💾 新增這 {len(ok_rows)} 盤", type="primary", key="btn_batch_save"):
-            saved = 0
+            saved, new_ids = 0, {}
             for r in ok_rows:
-                if r.get("gr") is not None:          # 第一次出現的外國對手：順便存進對手庫
+                if r.get("gr") is not None and r["gr"]["id"] in new_ids:   # 同一批裡同一位新對手只建一次
+                    r["opp_id"] = new_ids[r["gr"]["id"]]
+                elif r.get("gr") is not None:          # 第一次出現的外國對手：順便存進對手庫
                     g = r["gr"]
                     new_id = str(uuid.uuid4())
+                    new_ids[g["id"]] = new_id
                     append_opponent({"id": new_id, "name": r["opp_name"], "nationality": r["opp_nat"],
                                      "rating": r["opp_rating"], "is_estimate": False,
                                      "birth_year": gr_birth_year(g["id"]) or "", "created_at": date.today().isoformat(),
@@ -475,10 +484,31 @@ with tab_batch:
                     "created_at": now.strftime("%Y-%m-%d %H:%M"),
                     "category": r["category"], "rating_correction": r["corr"], "source": "批次",
                     "opp_birth_year": r.get("opp_by") or "",
+                    "claude_prob": r["claude_p"], "muse_prob": r["muse"] if r.get("muse") is not None else "",
+                    "model_version": pm.MODEL_VERSION, "locked_at": now.strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 saved += 1
             st.session_state.pop("batch_text", None)
             st.session_state["batch_msg"] = f"✅ 已新增 {saved} 盤預測，已鎖定存檔"
+            st.rerun()
+
+    # ── 批次填賽果（排程助手隔天對答案用；只填還沒結果、同日同兩人唯一對上的盤）──
+    st.divider()
+    st.markdown("#### 🏁 批次填賽果")
+    if "batch_res_msg" in st.session_state:
+        st.success(st.session_state.pop("batch_res_msg"))
+    st.caption("每行一盤：日期｜甲｜乙｜勝者姓名（甲乙順序不拘）。只填預測表裡還沒有結果、同一天同兩人唯一對上的盤；對不上的列出來不填。")
+    res_text = st.text_area("賽果", key="batch_res_text", height=120, placeholder="2026-12-15｜一力遼｜井山裕太｜一力遼")
+    if res_text.strip():
+        res_rows = bc.parse_results(res_text, date.today())
+        plan = bc.match_results(res_rows, matches)
+        st.dataframe(pd.DataFrame([{"行": x["line"], "狀態": x["note"]} for x in plan]), hide_index=True, use_container_width=True)
+        todo = [x for x in plan if x["match_id"]]
+        if todo and st.button(f"💾 填入這 {len(todo)} 盤結果", type="primary", key="btn_batch_res"):
+            for x in todo:
+                fill_match_result(x["match_id"], x["result"])
+            st.session_state.pop("batch_res_text", None)
+            st.session_state["batch_res_msg"] = f"✅ 已填入 {len(todo)} 盤結果"
             st.rerun()
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -655,6 +685,8 @@ with tab_new:
                     "pre_game": str(is_pre).upper(),
                     "start_time": start_t.strftime("%H:%M"),
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "claude_prob": pm.claude_prob(adj_p), "model_version": pm.MODEL_VERSION,
+                    "locked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "taiwan_birth_year": tw_by if tw_by > 0 else "",
                     "opp_birth_year": opp_data.get("birth_year") or "",
                 }
@@ -678,11 +710,14 @@ with tab_pending:
         for m in sorted(pending, key=lambda x: x["date"], reverse=True):
             with st.expander(f"📅 {m['date']}　{m['event']}　{m['taiwan_name']} vs {m['opp_name']}"):
                 c1, c2, c3 = st.columns(3)
-                c1.markdown(f"**台灣：** {m['taiwan_name']} ({m['taiwan_rating']})")
+                _obs = m.get("category") == "觀察"
+                c1.markdown(f"**{'甲方' if _obs else '台灣'}：** {m['taiwan_name']} ({m['taiwan_rating']})")
                 c2.markdown(f"**對手：** {m['opp_name']} ({m['opp_nationality']}) {m['opp_rating']}{'*' if m['opp_is_estimate'] else ''}")
                 _mine = f"{m['my_prob']:.0f}%" if m.get("my_prob") is not None else m["my_prediction"]
                 c3.markdown(f"**系統預測：** {m['system_win_prob']}%　｜　**我：** {_mine}")
-                result_choice = st.radio("實際結果", ["台灣選手勝","對手勝"], horizontal=True, key=f"res_{m['id']}")
+                _opts = [f"甲：{m['taiwan_name']} 勝", f"乙：{m['opp_name']} 勝"] if _obs else ["台灣選手勝", "對手勝"]
+                _pick = st.radio("實際結果", _opts, horizontal=True, key=f"res_{m['id']}")
+                result_choice = ["台灣選手勝", "對手勝"][_opts.index(_pick)]
                 if st.button("✅ 確認填入", key=f"confirm_{m['id']}"):
                     try:
                         fill_match_result(m["id"], result_choice)
@@ -694,7 +729,38 @@ with tab_pending:
 #  Tab 3：統計
 # ═══════════════════════════════════════════════════════════════════════════════
 with tab_stats:
-    completed = [m for m in matches if m["actual_result"]]
+    completed_all = [m for m in matches if m["actual_result"]]
+
+    # ── AI 預測比賽：基準 Elo vs Claude 模型 vs Muse（同一批賽前鎖定的盤）──
+    st.markdown("### 🏆 AI 預測比賽")
+    _ai = pd.DataFrame([m for m in completed_all if m.get("pre_game") and m.get("claude_prob") is not None])
+    if _ai.empty:
+        st.info("還沒有賽前鎖定、已有結果的 AI 預測。排程每晚送進來、隔天對完答案後，這裡就會開始累積。")
+    else:
+        _ai["y"] = (_ai["actual_result"] == "台灣選手勝").astype(int)
+        import math
+        def _score(p, y):
+            p = p.clip(1, 99) / 100
+            return {"命中率": f"{((p > .5) == y.astype(bool)).mean()*100:.1f}%" if len(p) else "—",
+                    "Brier": f"{((p - y) ** 2).mean():.3f}",
+                    "Log loss": f"{(-(y * p.map(math.log) + (1 - y) * (1 - p).map(math.log))).mean():.3f}"}
+        groups = [("全部", _ai), ("台灣相關", _ai[_ai["category"] != "觀察"]), ("觀察組", _ai[_ai["category"] == "觀察"])]
+        rows_ai = []
+        for gname, d in groups:
+            if d.empty:
+                continue
+            both = d[d["muse_prob"].notna()]
+            rows_ai.append({"範圍": gname, "預測者": "📐 基準 Elo", "盤數": len(d), **_score(d["system_win_prob"], d["y"])})
+            rows_ai.append({"範圍": gname, "預測者": "🤖 Claude 模型", "盤數": len(d), **_score(d["claude_prob"], d["y"])})
+            if len(both):
+                rows_ai.append({"範圍": gname, "預測者": "🧚 Muse（她有預測的盤）", "盤數": len(both), **_score(both["muse_prob"], both["y"])})
+                rows_ai.append({"範圍": gname, "預測者": "　└ 同一批盤的 Claude", "盤數": len(both), **_score(both["claude_prob"], both["y"])})
+                rows_ai.append({"範圍": gname, "預測者": "　└ 同一批盤的基準 Elo", "盤數": len(both), **_score(both["system_win_prob"], both["y"])})
+        st.dataframe(pd.DataFrame(rows_ai), hide_index=True, use_container_width=True)
+        st.caption("Brier、Log loss 越低越準（每盤都說五五波：Brier 0.250、Log loss 0.693）。比較 Muse 時要看「同一批盤」的列。"
+                   f"Claude 模型版本：{', '.join(sorted(_ai['model_version'].astype(str).unique()))}（v0-elo 等於基準 Elo，回測通過的修正項才會換上）。")
+
+    completed = [m for m in completed_all if m.get("category") != "觀察"]   # 下面的舊統計只看台灣選手
 
     if not completed:
         st.info("尚無已完成對局")
