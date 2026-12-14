@@ -415,9 +415,42 @@ player_opts = (
 
 st.title("🎯 勝負預測系統")
 
-tab_new, tab_batch, tab_pending, tab_stats, tab_opps, tab_cfg = st.tabs(
-    ["📝 新增對局","📥 批次新增","⏳ 待填結果","📊 統計","👥 對手庫","⚙️ 設定"]
+tab_upcoming, tab_new, tab_batch, tab_pending, tab_stats, tab_opps, tab_cfg = st.tabs(
+    ["🔮 賽前預測","📝 新增對局","📥 批次新增","⏳ 待填結果","📊 統計","👥 對手庫","⚙️ 設定"]
 )
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Tab：賽前預測（還沒有結果的盤，三方勝率一起看）
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_upcoming:
+    st.markdown("#### 🔮 賽前預測")
+    _today = date.today().isoformat()
+    _up = [m for m in matches if m["actual_result"] is None and str(m.get("date", ""))[:10] >= _today]
+    if not _up:
+        st.info("目前沒有即將開賽、已鎖定預測的對局。每晚 21:31 排程會把隔天的對局送進來。")
+    else:
+        _scope = st.radio("範圍", ["全部", "台灣相關", "觀察組"], horizontal=True, key="up_scope")
+        if _scope == "台灣相關":
+            _up = [m for m in _up if m.get("category") != "觀察"]
+        elif _scope == "觀察組":
+            _up = [m for m in _up if m.get("category") == "觀察"]
+        def _pct(x):
+            return f"{x:.0f}%" if x is not None else "—"
+        rows_up = []
+        for m in sorted(_up, key=lambda x: (str(x["date"]), str(x.get("start_time", "")))):
+            elo, cl, mu = m["system_win_prob"], m.get("claude_prob"), m.get("muse_prob")
+            vals = [v for v in (elo, cl, mu) if v is not None]
+            rows_up.append({
+                "日期": str(m["date"])[:10], "開賽": m.get("start_time", ""), "賽事": m["event"],
+                "甲方": f"{m['taiwan_name']}", "乙方": f"{m['opp_name']}",
+                "類別": m.get("category", ""),
+                "📐 Elo": _pct(elo), "🤖 Claude": _pct(cl), "🧚 Muse": _pct(mu),
+                "看好": (m["taiwan_name"] if sum(vals) / len(vals) >= 50 else m["opp_name"]) if vals else "",
+                "分歧": f"{max(vals) - min(vals):.0f}" if len(vals) > 1 else "",
+            })
+        st.dataframe(pd.DataFrame(rows_up), hide_index=True, use_container_width=True)
+        st.caption("勝率都是「甲方」贏的機率；有台灣選手的盤，甲方就是台灣選手。「分歧」＝三方最高和最低差幾個百分點，越大代表大家看法越不同。"
+                   "賽前鎖定後不會再改；賽後對答案的成績在「📊 統計」最上面。")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Tab：批次新增（每日排程助手送賽程用；教練也可以貼）
