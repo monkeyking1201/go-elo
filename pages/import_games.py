@@ -10,7 +10,7 @@ import pandas as pd
 
 import elo_core as core
 import import_core as imp
-from sheets_io import load_players, load_history_raw, add_players, settle_matches
+from sheets_io import load_players, load_history_raw, add_players, settle_matches, autofill_predictions
 
 st.set_page_config(page_title="正式賽匯入", page_icon="📥", layout="wide",
                    initial_sidebar_state="collapsed")
@@ -183,6 +183,17 @@ if st.button("⚡ 結算勾選的對局", type="primary", use_container_width=Tr
         ok, msgs = settle_matches(pairs, weeks, types, notes, keys)
     head = (f"✅ 已匯入 {len(pairs)} 盤正式賽" + (f"，新增 {len(to_add)} 位對手" if to_add else "")) if ok \
         else "⚠️ 匯入失敗，沒有寫入任何對局"
+    if ok:
+        try:
+            filled, review = autofill_predictions(
+                [{"date": c["date"], "winner": c["winner"], "loser": c["loser"],
+                  "winner_num": name_to_num.get(c["winner"]), "loser_num": name_to_num.get(c["loser"])} for c in todo])
+            if filled:
+                msgs = msgs + [f"🎯 預測自動對答案：{x}" for x in filled]
+            if review:
+                msgs = msgs + [f"⚠️ {x}" for x in review]
+        except Exception as e:
+            msgs = msgs + [f"⚠️ 預測自動對答案失敗（不影響等級分）：{e}"]
     st.session_state["imp_result"] = (ok, [head] + msgs)
     st.session_state.pop("imp_games", None)
     st.session_state.pop("imp_opps", None)

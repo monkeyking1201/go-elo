@@ -11,6 +11,8 @@ from gspread.exceptions import APIError
 from google.oauth2.service_account import Credentials
 import pandas as pd
 
+import goratings as gr
+
 # ─── Page Config ──────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="勝負預測", page_icon="🎯",
@@ -36,14 +38,17 @@ ul[data-baseweb="menu"] li{min-height:52px!important;font-size:19px!important;}
 SCOPE = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
 
 # birth_year 加在最後，確保舊資料欄位位置不變
-OPPONENT_HDRS = ["id","name","nationality","rating","is_estimate","created_at","birth_year"]
+OPPONENT_HDRS = ["id","name","nationality","rating","is_estimate","created_at","birth_year",
+                 "gr_id","gr_rating","gr_date","rating_note"]   # goratings 欄位放最後
 MATCH_HDRS    = [
     "id","date","event","taiwan_num","taiwan_name","taiwan_rating",
     "opp_id","opp_name","opp_nationality","opp_rating","opp_is_estimate",
     "time_control","base_win_prob","system_win_prob",
     "my_prediction","actual_result","created_at",
     "taiwan_birth_year","opp_birth_year",   # 新增，放最後
+    "my_prob","pre_game","start_time",      # 五檔信心（台灣選手勝率）、是否賽前預測、開賽時間
 ]
+CONF_LEVELS = [(15, "對手穩勝"), (35, "對手偏勝"), (50, "五五波"), (65, "台灣偏勝"), (85, "台灣穩勝")]
 SETTINGS_HDRS    = ["key","value"]
 DEFAULT_SETTINGS = {"compression_one": 0.85, "compression_both": 0.75}
 AGE_BRACKETS     = ["25歲以下","25–29","30–34","35–39","40–44","45歲以上"]
@@ -122,6 +127,11 @@ def load_matches():
             r[k] = float(r.get(k) or 0)
         for k in ["taiwan_birth_year","opp_birth_year"]:
             r[k] = int(r.get(k) or 0)
+        # 五檔信心：舊紀錄沒有 → None（不算 Brier，只算命中率）
+        r["my_prob"] = float(r["my_prob"]) if str(r.get("my_prob", "")).strip() not in ("", "None") else None
+        # 是否賽前預測：舊紀錄只有日期，「建立日早於對局日」才算賽前；同一天的分不清賽前賽後，不列入比較
+        pg = str(r.get("pre_game", "")).strip().upper()
+        r["pre_game"] = (pg == "TRUE") if pg in ("TRUE", "FALSE") else str(r.get("created_at", ""))[:10] < str(r.get("date", ""))
     return rows
 
 @st.cache_data(ttl=60)
@@ -156,13 +166,59 @@ def load_taiwan_players():
 # ─── 資料寫入 ─────────────────────────────────────────────────────────────────
 def append_opponent(opp):
     ws = get_ws("Opponents", OPPONENT_HDRS[:6])
-    ensure_col(ws, "birth_year")
-    api_retry(ws.append_row, [
-        opp["id"], opp["name"], opp["nationality"],
-        opp["rating"], str(opp["is_estimate"]), opp["created_at"],
-        opp.get("birth_year") or "",
-    ])
+    for c in OPPONENT_HDRS[6:]:
+        ensure_col(ws, c)
+    hdrs = api_retry(ws.row_values, 1)
+    vals = {**opp, "is_estimate": str(opp["is_estimate"]), "birth_year": opp.get("birth_year") or ""}
+    api_retry(ws.append_row, [vals.get(h, "") for h in hdrs])
     st.cache_data.clear()
+
+
+# ─── goratings 快取（伺服器每天抓一次；抓不到就用試算表裡上次存的，並標出日期）──
+GR_CACHE_HDRS = ["id","name_zh","name_en","sex","cc","rating","rank","fetched"]
+
+@st.cache_data(ttl=6 * 3600, show_spinner="讀取 goratings 排名…")
+def load_goratings():
+    """回傳 (players, 資料日期, 是否為備份)。來源依序：goratings → 台灣鏡像站 go.vks.tw → 試算表裡上次的備份"""
+    today = date.today().isoformat()
+    ws = get_ws("GoRatingsCache", GR_CACHE_HDRS)
+    try:
+        try:
+            players = gr.fetch_all()
+        except Exception:
+            players = gr.fetch_vks()
+        api_retry(ws.clear)
+        api_retry(ws.resize, rows=len(players) + 10, cols=len(GR_CACHE_HDRS))
+        api_retry(ws.update, values=[GR_CACHE_HDRS] + [[p["id"], p["name_zh"], p["name_en"], p["sex"],
+                  p["cc"], p["rating"], p["rank"], today] for p in players], range_name="A1")
+        return players, today, False
+    except Exception:
+        rows = api_retry(ws.get_all_records)
+        players = [{**r, "id": str(r["id"]), "rating": int(r["rating"]), "name_zh": str(r["name_zh"]),
+                    "name_en": str(r["name_en"])} for r in rows]
+        return players, (str(rows[0]["fetched"]) if rows else ""), True
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def gr_birth_year(pid):
+    try:
+        return gr.fetch_birth_year(pid)
+    except Exception:
+        return None
+
+
+def _apply_gr_pick(p, offset, fetched):
+    """按「帶入」時執行：把 goratings 資料填進新建對手的表單"""
+    by = gr_birth_year(p["id"])
+    st.session_state["new_name"] = gr.display_name(p)
+    nat = gr.CC_NAME.get(p["cc"], "其他")
+    st.session_state["new_nat"] = nat if nat in ["中國","韓國","日本","台灣"] else "其他"
+    st.session_state["new_rating"] = int(p["rating"]) + int(offset)
+    st.session_state["new_est"] = False
+    if by:
+        st.session_state["new_by"] = int(by)
+    st.session_state["gr_pick"] = {"gr_id": p["id"], "gr_rating": int(p["rating"]), "gr_date": fetched,
+                                   "rating_note": f"goratings {p['rating']}" + (f" {'+' if offset >= 0 else ''}{offset}（換算）" if offset else ""),
+                                   "by_found": bool(by)}
 
 def update_opponent_row(opp_id, rating, nationality, is_estimate, birth_year):
     ws      = get_ws("Opponents", OPPONENT_HDRS[:6])
@@ -191,17 +247,12 @@ def delete_opponent_row(opp_id):
 
 def append_match(m):
     ws = get_ws("Matches", MATCH_HDRS[:17])
-    ensure_col(ws, "taiwan_birth_year")
-    ensure_col(ws, "opp_birth_year")
-    api_retry(ws.append_row, [
-        m["id"], m["date"], m["event"],
-        m["taiwan_num"], m["taiwan_name"], m["taiwan_rating"],
-        m["opp_id"], m["opp_name"], m["opp_nationality"],
-        m["opp_rating"], str(m["opp_is_estimate"]),
-        m["time_control"], m["base_win_prob"], m["system_win_prob"],
-        m["my_prediction"], "", m["created_at"],
-        m.get("taiwan_birth_year") or "", m.get("opp_birth_year") or "",
-    ])
+    for c in MATCH_HDRS[17:]:
+        ensure_col(ws, c)
+    hdrs = api_retry(ws.row_values, 1)
+    vals = {**m, "opp_is_estimate": str(m["opp_is_estimate"]), "actual_result": "",
+            "taiwan_birth_year": m.get("taiwan_birth_year") or "", "opp_birth_year": m.get("opp_birth_year") or ""}
+    api_retry(ws.append_row, [vals.get(h, "") for h in hdrs])
     st.cache_data.clear()
 
 def fill_match_result(match_id, result):
@@ -406,11 +457,45 @@ with tab_new:
                 age_info = f"（{date.today().year - opp_data['birth_year']} 歲）" if opp_data.get("birth_year", 0) > 0 else "（年齡未填）"
                 est_tag  = "（估計值）" if opp_data["is_estimate"] else ""
                 st.metric("對手等級分", f"{opp_data['rating']}{est_tag}", age_info)
+                if opp_data.get("gr_id"):
+                    try:
+                        _gp, _gd, _ = load_goratings()
+                        _now = next((p for p in _gp if p["id"] == str(opp_data["gr_id"])), None)
+                        if _now and _now["rating"] != opp_data["rating"]:
+                            st.caption(f"參考：goratings 目前 {_now['rating']}（{_gd}），對手庫存的是 {opp_data['rating']}。"
+                                       "對手庫分數不會自動被改，要更新請到「對手庫」手動改。")
+                    except Exception:
+                        pass
         else:
+            # ── 從 goratings 搜尋 ──
+            gr_players, gr_date_s, gr_backup = load_goratings()
+            gr_off = 0   # 教練決定：外國選手直接用 goratings 分數，不換算
+            st.markdown("**🔍 從 goratings 搜尋**")
+            q = st.text_input("輸入姓名：繁體、簡體、英文都可以", key="gr_q", placeholder="例：柯潔、申真諝、Ichiriki")
+            if gr_backup:
+                st.warning(f"今天連不到 goratings，使用 {gr_date_s or '之前'} 的備份資料")
+            if q:
+                found = gr.search(gr_players, q)
+                if not found:
+                    st.info("goratings 找不到這個名字（可能不在活躍排名裡），請在下面手動填，並勾「估計值」")
+                else:
+                    known = {str(o.get("gr_id")) for o in opponents if o.get("gr_id")}
+                    labels = [f"{p['name_zh']}　{p['name_en']}｜{gr.CC_NAME.get(p['cc'], p['cc'])}{p['sex']}｜"
+                              f"goratings {p['rating']}（第 {p['rank']} 名）"
+                              + ("　⚠️ 對手庫已有" if p["id"] in known else "") for p in found]
+                    pick = st.radio("請確認是哪一位（同名時看國籍和分數）", range(len(found)),
+                                    format_func=lambda i: labels[i], key="gr_pick_idx")
+                    st.button("⬇️ 帶入這位", key="btn_gr_fill", on_click=_apply_gr_pick,
+                              args=(found[pick], gr_off, gr_date_s))
+            st.caption(f"外國選手直接使用 goratings 分數（資料日期 {gr_date_s}）")
+            if st.session_state.get("gr_pick"):
+                gp = st.session_state["gr_pick"]
+                st.success(f"已帶入：{gp['rating_note']}" + ("" if gp["by_found"] else "；goratings 沒有出生年，請手動補"))
+            st.markdown("---")
             nc1, nc2 = st.columns(2)
             with nc1:
                 new_name = st.text_input("姓名", key="new_name")
-                new_nat  = st.selectbox("國籍", ["中國","韓國","日本","其他"], key="new_nat")
+                new_nat  = st.selectbox("國籍", ["中國","韓國","日本","台灣","其他"], key="new_nat")
                 new_by   = st.number_input("出生年份", 1960, 2015, 1995, 1, key="new_by",
                                            help="例：1990。不確定可留預設，之後在對手庫補填")
             with nc2:
@@ -421,6 +506,10 @@ with tab_new:
                 if not new_name.strip():
                     st.error("請填入對手姓名")
                 else:
+                    gp = st.session_state.get("gr_pick") or {}
+                    note = gp.get("rating_note", "")
+                    if gp and int(new_rating) != gp["gr_rating"] + gr_off:
+                        note += f"｜教練改為 {int(new_rating)}"
                     opp_data = {
                         "id": str(uuid.uuid4()),
                         "name": new_name.strip(),
@@ -429,9 +518,12 @@ with tab_new:
                         "is_estimate": new_est,
                         "birth_year": int(new_by),
                         "created_at": date.today().isoformat(),
+                        "gr_id": gp.get("gr_id", ""), "gr_rating": gp.get("gr_rating", ""),
+                        "gr_date": gp.get("gr_date", ""), "rating_note": note or "手動輸入",
                     }
                     try:
                         append_opponent(opp_data)
+                        st.session_state.pop("gr_pick", None)
                         st.success(f"✅ 已儲存：{opp_data['name']}")
                         st.rerun()
                     except Exception as e:
@@ -462,7 +554,14 @@ with tab_new:
         with mc1: match_date  = st.date_input("日期", value=date.today(), key="match_date")
         with mc2: match_event = st.text_input("賽事名稱", placeholder="例：三星杯預選", key="match_event")
         with mc3: time_ctrl   = st.selectbox("用時制度", ["慢棋","快棋","超快棋"], key="time_ctrl")
-        my_pred = st.radio("📌 我的預測", ["台灣選手勝","對手勝"], horizontal=True, key="my_pred")
+        conf = st.select_slider("📌 我的預測（台灣選手勝率）", options=[v for v, _ in CONF_LEVELS], value=50,
+                                format_func=lambda v: f"{dict(CONF_LEVELS)[v]}（{v}%）", key="my_conf")
+        my_pred = "台灣選手勝" if conf > 50 else ("對手勝" if conf < 50 else "五五波")
+        start_t = st.time_input("開賽時間", value=datetime.strptime("10:00", "%H:%M").time(), step=1800, key="start_t")
+        is_pre = datetime.now() < datetime.combine(match_date, start_t)
+        if not is_pre:
+            st.warning("已經過了開賽時間：這筆會標成「賽後補登」，不列入三方比較（避免知道結果後才預測）。")
+        st.caption("存檔後預測就鎖定，系統會記下存檔時間，之後不能修改。")
 
         if st.button("💾 儲存對局預測", type="primary", key="btn_save_match"):
             if not match_event.strip():
@@ -484,13 +583,16 @@ with tab_new:
                     "base_win_prob": base_p,
                     "system_win_prob": adj_p,
                     "my_prediction": my_pred,
+                    "my_prob": conf,
+                    "pre_game": str(is_pre).upper(),
+                    "start_time": start_t.strftime("%H:%M"),
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "taiwan_birth_year": tw_by if tw_by > 0 else "",
                     "opp_birth_year": opp_data.get("birth_year") or "",
                 }
                 try:
                     append_match(rec)
-                    st.success(f"✅ {tw_name} vs {opp_data['name']}｜系統預測 {adj_p}%｜我押：{my_pred}")
+                    st.success(f"✅ {tw_name} vs {opp_data['name']}｜系統預測 {adj_p}%｜我：{dict(CONF_LEVELS)[conf]}（{conf}%）")
                 except Exception as e:
                     st.error(f"儲存失敗：{e}")
     else:
@@ -510,7 +612,8 @@ with tab_pending:
                 c1, c2, c3 = st.columns(3)
                 c1.markdown(f"**台灣：** {m['taiwan_name']} ({m['taiwan_rating']})")
                 c2.markdown(f"**對手：** {m['opp_name']} ({m['opp_nationality']}) {m['opp_rating']}{'*' if m['opp_is_estimate'] else ''}")
-                c3.markdown(f"**系統預測：** {m['system_win_prob']}%　｜　**我押：** {m['my_prediction']}")
+                _mine = f"{m['my_prob']:.0f}%" if m.get("my_prob") is not None else m["my_prediction"]
+                c3.markdown(f"**系統預測：** {m['system_win_prob']}%　｜　**我：** {_mine}")
                 result_choice = st.radio("實際結果", ["台灣選手勝","對手勝"], horizontal=True, key=f"res_{m['id']}")
                 if st.button("✅ 確認填入", key=f"confirm_{m['id']}"):
                     try:
@@ -533,10 +636,33 @@ with tab_stats:
         df_c["sys_pred_tw"] = df_c["system_win_prob"] > 50
         df_c["my_pred_tw"]  = df_c["my_prediction"] == "台灣選手勝"
         df_c["sys_correct"] = df_c["sys_pred_tw"] == df_c["tw_win"].astype(bool)
-        df_c["my_correct"]  = df_c["my_pred_tw"]  == df_c["tw_win"].astype(bool)
+        df_c["my_correct"]  = (df_c["my_pred_tw"] == df_c["tw_win"].astype(bool)).where(df_c["my_prediction"] != "五五波")
         df_c["brier"]       = ((df_c["system_win_prob"] / 100) - df_c["tw_win"]) ** 2
         df_c["rating_diff"] = df_c["taiwan_rating"] - df_c["opp_rating"]
         n = len(df_c)
+
+        # ── 三方比較（只算賽前預測）──
+        st.markdown("### 🏁 三方比較：我 vs 系統 vs 射飛鏢")
+        pre = df_c[df_c["pre_game"]]
+        if pre.empty:
+            st.info("還沒有賽前預測的完成對局")
+        else:
+            # 三方一律用「同一批盤」比較（Muse 稽核）：命中率用我沒押五五波的盤；Brier 用我有給信心的盤
+            hit_set = pre[pre["my_prediction"] != "五五波"]
+            bri_set = pre[pre["my_prob"].notna()]
+            hit = lambda pred_tw, d: f"{(pred_tw == d['tw_win'].astype(bool)).mean()*100:.1f}%" if len(d) else "—"
+            bri = lambda p, d: f"{(((p / 100) - d['tw_win']) ** 2).mean():.3f}" if len(d) else "—"
+            tbl = pd.DataFrame([
+                {"": "🧑 我", "命中率": hit(hit_set["my_prediction"] == "台灣選手勝", hit_set),
+                 "Brier": bri(bri_set["my_prob"], bri_set)},
+                {"": "🤖 系統（Elo）", "命中率": hit(hit_set["system_win_prob"] > 50, hit_set),
+                 "Brier": bri(bri_set["system_win_prob"], bri_set)},
+                {"": "🎯 射飛鏢", "命中率": "50%（期望值）" if len(hit_set) else "—", "Brier": "0.250" if len(bri_set) else "—"},
+            ])
+            st.dataframe(tbl, hide_index=True, use_container_width=True)
+            st.caption(f"命中率：{len(hit_set)} 盤（我沒押五五波的）；Brier：{len(bri_set)} 盤（我有給五檔信心的，舊紀錄沒有）。"
+                       "三方都用同一批盤比。Brier 越低越準：0 是全對、0.25 等於每盤都說五五波，還會懲罰「很有把握卻猜錯」。"
+                       f"賽後補登或時間不明的 {len(df_c) - len(pre)} 盤不列入。")
 
         # ── 基本指標 ──
         st.markdown("### 基本指標")
@@ -549,7 +675,7 @@ with tab_stats:
         sc5.metric("Brier Score", f"{df_c['brier'].mean():.3f}", help="越低越準")
 
         # ── 分歧盤 ──
-        diverge = df_c[df_c["sys_pred_tw"] != df_c["my_pred_tw"]]
+        diverge = df_c[(df_c["sys_pred_tw"] != df_c["my_pred_tw"]) & (df_c["my_prediction"] != "五五波")]
         st.markdown("### 🔑 分歧盤分析")
         if len(diverge) == 0:
             st.info("目前無分歧盤")
@@ -712,12 +838,12 @@ with tab_stats:
             bg     = "#fff" if i%2==0 else "#f3f6fd"
             res    = m["actual_result"]
             sys_ok = (m["system_win_prob"]>50) == (res=="台灣選手勝")
-            my_ok  = (m["my_prediction"]=="台灣選手勝") == (res=="台灣選手勝")
+            my_ok  = None if m["my_prediction"] == "五五波" else (m["my_prediction"]=="台灣選手勝") == (res=="台灣選手勝")
             badge  = '<span class="badge-win">台灣勝</span>' if res=="台灣選手勝" else '<span class="badge-lose">對手勝</span>'
             r_html += (f'<tr style="background:{bg}"><td>{m["date"]}</td><td>{m["event"]}</td>'
                        f'<td>{m["taiwan_name"]}</td><td>{m["opp_name"]} ({m["opp_nationality"]})</td>'
                        f'<td class="c">{m["system_win_prob"]}% {"✅" if sys_ok else "❌"}</td>'
-                       f'<td class="c">{"台灣" if m["my_prediction"]=="台灣選手勝" else "對手"} {"✅" if my_ok else "❌"}</td>'
+                       f'<td class="c">{"五五" if my_ok is None else ("台灣" if m["my_prediction"]=="台灣選手勝" else "對手")} {"" if my_ok is None else ("✅" if my_ok else "❌")}</td>'
                        f'<td class="c">{badge}</td></tr>')
         r_html += "</tbody></table></div>"
         st.html(r_html)
