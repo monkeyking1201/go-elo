@@ -1,5 +1,5 @@
 """
-批次新增預測：解析「日期｜賽事｜我方｜對手｜讀秒｜開賽時間」，對上選手、算勝率。
+批次新增預測：解析「日期｜賽事｜我方｜對手｜讀秒｜開賽時間｜Muse勝率」，對上選手、算勝率。
 給每日排程助手（或教練）一次送進多盤用。不依賴 Streamlit / Google Sheets。
 """
 
@@ -47,8 +47,20 @@ def parse_lines(text: str, today: date) -> list:
         row["event"], row["me"], row["opp"] = parts[1], parts[2], parts[3]
         row["time_control"] = parts[4] if len(parts) > 4 and parts[4] else "慢棋"
         row["start"] = parse_time(parts[5]) if len(parts) > 5 else None
+        row["muse"] = None                                  # 第 7 欄（選填）：Muse 給「我方／甲方」的勝率 0–100
+        if len(parts) > 6 and parts[6]:
+            m = re.search(r"\d+(?:\.\d+)?", parts[6])
+            if not m or not 0 <= float(m.group()) <= 100:
+                row["error"] = row["error"] or f"Muse 勝率「{parts[6]}」要是 0–100 的數字"
+            else:
+                row["muse"] = float(m.group())
         out.append(row)
     return out
+
+
+def _gr_unique(gr_players: list, key: str):
+    hits = [g for g in gr_players if gr.norm(g["name_zh"]) == key or (g.get("name_en") and gr.norm(g["name_en"]) == key)]
+    return hits
 
 
 def resolve(rows: list, players: list, opponents: list, gr_players: list, correction: int):
@@ -56,7 +68,10 @@ def resolve(rows: list, players: list, opponents: list, gr_players: list, correc
     players: 選手表 [{"號碼","姓名","等級分","類型"}]（教練自己的分數，台灣選手用這個）
     opponents: 對手庫 [{"id","name","nationality","rating","is_estimate","birth_year","gr_id"}]
     gr_players: goratings 名單；correction: 國際賽預測時加在外國對手身上的校正（教練決定只在預測時用）
-    每列補上 me_num/me_rating/opp_rating/opp_source/category/... 或 error
+    三種情況：
+      我方在選手表 → 原本流程（國內／國際）
+      只有對手在選手表 → 兩邊對調再走原本流程（Muse 勝率跟著翻成 100−x）
+      兩邊都不在選手表 → 觀察組：兩位都要在 goratings 唯一對上，用 goratings 原始分，不校正、不進對手庫
     """
     pl = {gr.norm(p["姓名"]): p for p in players if p.get("類型") != "代號"}
     op = {}
@@ -65,9 +80,28 @@ def resolve(rows: list, players: list, opponents: list, gr_players: list, correc
     for r in rows:
         if r["error"]:
             continue
+        r["swapped"] = False
+        if gr.norm(r["me"]) not in pl and gr.norm(r["opp"]) in pl:
+            r["me"], r["opp"], r["swapped"] = r["opp"], r["me"], True
+            if r.get("muse") is not None:
+                r["muse"] = round(100 - r["muse"], 1)
         me = pl.get(gr.norm(r["me"]))
-        if not me:
-            r["error"] = f"選手表找不到我方選手「{r['me']}」"
+        if not me:                                       # 觀察組：國外對國外
+            sides = []
+            for nm in (r["me"], r["opp"]):
+                hits = _gr_unique(gr_players, gr.norm(nm))
+                if len(hits) != 1:
+                    r["error"] = (f"goratings 有 {len(hits)} 位「{nm}」，請改寫成完整姓名或英文名" if hits
+                                  else f"選手表和 goratings 都找不到「{nm}」")
+                    break
+                sides.append(hits[0])
+            if r["error"]:
+                continue
+            a, b = sides
+            r.update(me_num="", me_id=f"GR:{a['id']}", me_name=gr.display_name(a), me_rating=int(a["rating"]),
+                     opp_name=gr.display_name(b), opp_rating=int(b["rating"]), opp_nat=gr.CC_NAME.get(b["cc"], "其他"),
+                     me_nat=gr.CC_NAME.get(a["cc"], "其他"), opp_est=False, opp_source="goratings（觀察組）",
+                     category="觀察", corr=0, opp_id=f"GR:{b['id']}", opp_by=0)
             continue
         r.update(me_num=int(me["號碼"]), me_name=str(me["姓名"]), me_rating=int(me["等級分"]))
         key = gr.norm(r["opp"])
@@ -85,7 +119,7 @@ def resolve(rows: list, players: list, opponents: list, gr_players: list, correc
             r["error"] = f"對手庫有 {len(op[key])} 位「{r['opp']}」，請到預測頁手動選"
             continue
         else:                                            # goratings：名字要完全對上、而且只有一位
-            hits = [g for g in gr_players if gr.norm(g["name_zh"]) == key or (g.get("name_en") and gr.norm(g["name_en"]) == key)]
+            hits = _gr_unique(gr_players, key)
             if len(hits) != 1:
                 r["error"] = (f"goratings 有 {len(hits)} 位「{r['opp']}」，請到預測頁用搜尋確認" if hits
                               else f"選手表、對手庫、goratings 都找不到「{r['opp']}」")
@@ -97,6 +131,67 @@ def resolve(rows: list, players: list, opponents: list, gr_players: list, correc
                      opp_source="goratings（新增到對手庫）", category="國際" if intl else "國內",
                      corr=correction if intl else 0, opp_id="", opp_by=0, gr=g)
     return rows
+
+
+def parse_results(text: str, today: date) -> list:
+    """賽果：每行「日期｜甲｜乙｜勝者姓名」（甲乙順序不拘）"""
+    out = []
+    for i, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[|｜\t]", line)]
+        row = {"line": i, "raw": line, "error": ""}
+        if len(parts) < 4:
+            row["error"] = "欄位不足（要：日期｜甲｜乙｜勝者）"
+        else:
+            try:
+                row["date"] = parse_date(parts[0], today)
+            except ValueError as e:
+                row["error"] = str(e)
+            row["a"], row["b"], row["winner"] = parts[1], parts[2], parts[3]
+            if gr.norm(row["winner"]) not in (gr.norm(row["a"]), gr.norm(row["b"])):
+                row["error"] = row["error"] or "勝者必須是甲或乙其中一位"
+        out.append(row)
+    return out
+
+
+def match_results(results: list, matches: list) -> list:
+    """
+    對上預測表還沒結果的列：同日、兩人姓名（繁簡正規化）相同、順序不拘。
+    一則賽果只對到一列、一列只被一則賽果對到才填；其餘回報待確認。不放寬日期。
+    回傳 [{"line","match_id","result","note"}]，result 是「台灣選手勝／對手勝」（觀察組＝甲方勝／乙方勝）
+    """
+    open_rows = [m for m in matches if not m.get("actual_result")]
+    cand = {}
+    for r in results:
+        if r["error"]:
+            continue
+        pair = {gr.norm(r["a"]), gr.norm(r["b"])}
+        cand[r["line"]] = [m for m in open_rows if str(m.get("date", ""))[:10] == r["date"].isoformat()
+                           and {gr.norm(m["taiwan_name"]), gr.norm(m["opp_name"])} == pair]
+    used = {}
+    for ln, ms in cand.items():
+        for m in ms:
+            used.setdefault(m["id"], []).append(ln)
+    out = []
+    for r in results:
+        if r["error"]:
+            out.append({"line": r["line"], "match_id": "", "result": "", "note": "⚠️ " + r["error"]})
+            continue
+        ms = cand[r["line"]]
+        if len(ms) != 1:
+            out.append({"line": r["line"], "match_id": "", "result": "",
+                        "note": "⚠️ 預測表沒有這盤（或已有結果）" if not ms else f"⚠️ 對到 {len(ms)} 盤，請手動填"})
+            continue
+        m = ms[0]
+        if len(used[m["id"]]) > 1:
+            out.append({"line": r["line"], "match_id": "", "result": "", "note": "⚠️ 同一盤被多則賽果對到，請手動填"})
+            continue
+        res = "台灣選手勝" if gr.norm(r["winner"]) == gr.norm(m["taiwan_name"]) else "對手勝"
+        out.append({"line": r["line"], "match_id": m["id"], "result": res,
+                    "note": f"✅ {m['taiwan_name']} vs {m['opp_name']}：{r['winner']} 勝"})
+    return out
 
 
 def dedup_key(d: date, me: str, opp: str) -> str:
