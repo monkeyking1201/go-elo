@@ -200,8 +200,8 @@ def load_goratings():
         return players, today, False
     except Exception:
         rows = api_retry(ws.get_all_records)
-        players = [{**r, "id": str(r["id"]), "rating": int(r["rating"]), "name_zh": str(r["name_zh"]),
-                    "name_en": str(r["name_en"])} for r in rows]
+        players = [{**r, "id": str(r["id"]), "rating": int(r["rating"]), "name_zh": gr.repair(str(r["name_zh"])),
+                    "name_en": str(r["name_en"]), "sex": gr.repair(str(r.get("sex", "")))} for r in rows]
         return players, (str(rows[0]["fetched"]) if rows else ""), True
 
 @st.cache_data(ttl=7 * 86400, show_spinner=False)
