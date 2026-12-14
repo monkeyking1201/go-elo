@@ -101,13 +101,37 @@ def parse_birth_year(html_text: str):
 
 
 # ─── 抓網頁 ──────────────────────────────────────────────────────────────────
-def fetch_all(timeout: int = 25) -> list:
+def _get_text(url: str, timeout: int) -> str:
+    """goratings 的回應沒有標 charset，requests 會當成 ISO-8859-1 解碼，中文變亂碼；一律用 UTF-8"""
     import requests
-    zh = parse_list(requests.get(f"{BASE}/zh/", headers=UA, timeout=timeout).text)
-    en = parse_list(requests.get(f"{BASE}/en/", headers=UA, timeout=timeout).text)
+    r = requests.get(url, headers=UA, timeout=timeout)
+    r.raise_for_status()
+    return r.content.decode("utf-8", errors="replace")
+
+
+def looks_garbled(players: list) -> bool:
+    """快取裡的中文名若是 UTF-8 被當 latin-1 解出來的亂碼（例如「ä¸åé¼」）就不能用"""
+    zh = [p.get("name_zh", "") for p in players if p.get("name_zh")]
+    return bool(zh) and sum(any("\u00c0" <= ch <= "\u00ff" for ch in n) for n in zh) > len(zh) / 2
+
+
+def repair(text: str) -> str:
+    """把 UTF-8 被當 latin-1 解碼的亂碼還原；本來就正常的字串原樣傳回"""
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
+def fetch_all(timeout: int = 25) -> list:
+    zh = parse_list(_get_text(f"{BASE}/zh/", timeout))
+    en = parse_list(_get_text(f"{BASE}/en/", timeout))
     if len(zh) < 100:
         raise RuntimeError(f"goratings 排名表只讀到 {len(zh)} 人，網站格式可能改了")
-    return merge_lists(zh, en)
+    out = merge_lists(zh, en)
+    if looks_garbled(out):
+        raise RuntimeError("goratings 中文名解碼成亂碼")
+    return out
 
 
 VKS_URL = "https://go.vks.tw/goratings"   # 台灣人做的 goratings 鏡像（繁體名），當備援
@@ -134,8 +158,7 @@ def fetch_birth_year(pid: str, timeout: int = 15):
     if not pid:
         return None
     import requests
-    r = requests.get(f"{BASE}/zh/players/{pid}.html", headers=UA, timeout=timeout)
-    return parse_birth_year(r.text)
+    return parse_birth_year(_get_text(f"{BASE}/zh/players/{pid}.html", timeout))
 
 
 # ─── 搜尋 ────────────────────────────────────────────────────────────────────
