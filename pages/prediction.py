@@ -12,6 +12,7 @@ from google.oauth2.service_account import Credentials
 import pandas as pd
 
 import goratings as gr
+import batch_core as bc
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -47,6 +48,7 @@ MATCH_HDRS    = [
     "my_prediction","actual_result","created_at",
     "taiwan_birth_year","opp_birth_year",   # 新增，放最後
     "my_prob","pre_game","start_time",      # 五檔信心（台灣選手勝率）、是否賽前預測、開賽時間
+    "category","rating_correction","source",# 國內／國際、預測時的校正分數、怎麼進來的（手動／批次）
 ]
 CONF_LEVELS = [(15, "對手穩勝"), (35, "對手偏勝"), (50, "五五波"), (65, "台灣偏勝"), (85, "台灣穩勝")]
 SETTINGS_HDRS    = ["key","value"]
@@ -127,6 +129,7 @@ def load_matches():
             r[k] = float(r.get(k) or 0)
         for k in ["taiwan_birth_year","opp_birth_year"]:
             r[k] = int(r.get(k) or 0)
+        r["category"] = str(r.get("category") or "").strip() or ("國內" if r.get("opp_nationality") == "台灣" else "國際")
         # 五檔信心：舊紀錄沒有 → None（不算 Brier，只算命中率）
         r["my_prob"] = float(r["my_prob"]) if str(r.get("my_prob", "")).strip() not in ("", "None") else None
         # 是否賽前預測：舊紀錄只有日期，「建立日早於對局日」才算賽前；同一天的分不清賽前賽後，不列入比較
@@ -409,9 +412,74 @@ player_opts = (
 
 st.title("🎯 勝負預測系統")
 
-tab_new, tab_pending, tab_stats, tab_opps, tab_cfg = st.tabs(
-    ["📝 新增對局","⏳ 待填結果","📊 統計","👥 對手庫","⚙️ 設定"]
+tab_new, tab_batch, tab_pending, tab_stats, tab_opps, tab_cfg = st.tabs(
+    ["📝 新增對局","📥 批次新增","⏳ 待填結果","📊 統計","👥 對手庫","⚙️ 設定"]
 )
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Tab：批次新增（每日排程助手送賽程用；教練也可以貼）
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_batch:
+    if "batch_msg" in st.session_state:
+        st.success(st.session_state.pop("batch_msg"))
+    st.markdown("#### 📥 批次新增預測")
+    st.caption("每行一盤：日期｜賽事｜我方選手｜對手｜讀秒制（選填，預設慢棋）｜開賽時間（選填，預設 12:00）。"
+               "系統自動找選手、算勝率並鎖定存檔；國際賽在預測時加上校正分數。")
+    batch_text = st.text_area("賽程", key="batch_text", height=180,
+                              placeholder="2026-12-21｜霸王賽循環圈第1輪｜陳映嘉｜陳威廷｜慢棋｜10:00\n12/18｜棋仙戰32強｜許皓鋐｜一力遼")
+    if batch_text.strip():
+        _gp, _gd, _gb = load_goratings()
+        corr, corr_pairs = gr.team_offset(_gp, df_players.to_dict("records"))
+        rows = bc.parse_lines(batch_text, date.today())
+        rows = bc.resolve(rows, df_players.to_dict("records"), opponents, _gp, corr)
+        existing = {bc.dedup_key(date.fromisoformat(str(m["date"])[:10]), m["taiwan_name"], m["opp_name"])
+                    for m in matches if str(m.get("date", ""))[:10]}
+        now = datetime.now()
+        preview = []
+        for r in rows:
+            if not r["error"] and bc.dedup_key(r["date"], r["me_name"], r["opp_name"]) in existing:
+                r["error"] = "已經有這盤的預測（同日同兩人），略過"
+            if r["error"]:
+                preview.append({"行": r["line"], "狀態": "⚠️ " + r["error"], "內容": r["raw"]})
+                continue
+            base_p, adj_p = calc_win_prob(r["me_rating"], r["opp_rating"] + r["corr"], r["opp_est"], settings=settings)
+            r["base_p"], r["adj_p"] = base_p, adj_p
+            r["pre"] = bc.is_pre_game(r["date"], r["start"], now)
+            preview.append({"行": r["line"], "狀態": "✅" + ("" if r["pre"] else "（已過開賽時間：記為賽後補登）"),
+                            "日期": r["date"].isoformat(), "賽事": r["event"], "我方": f"{r['me_name']} {r['me_rating']}",
+                            "對手": f"{r['opp_name']} {r['opp_rating']}" + (f"（+{r['corr']} 校正）" if r["corr"] else ""),
+                            "來源": r["opp_source"], "類別": r["category"], "勝率": f"{adj_p}%"})
+        st.dataframe(pd.DataFrame(preview), hide_index=True, use_container_width=True)
+        st.caption(f"國際賽校正：外國對手 +{corr}（用 {len(corr_pairs)} 位兩邊都有的台灣選手取中位數，只用在預測，等級分不變）")
+        ok_rows = [r for r in rows if not r["error"]]
+        if ok_rows and st.button(f"💾 新增這 {len(ok_rows)} 盤", type="primary", key="btn_batch_save"):
+            saved = 0
+            for r in ok_rows:
+                if r.get("gr") is not None:          # 第一次出現的外國對手：順便存進對手庫
+                    g = r["gr"]
+                    new_id = str(uuid.uuid4())
+                    append_opponent({"id": new_id, "name": r["opp_name"], "nationality": r["opp_nat"],
+                                     "rating": r["opp_rating"], "is_estimate": False,
+                                     "birth_year": gr_birth_year(g["id"]) or "", "created_at": date.today().isoformat(),
+                                     "gr_id": g["id"], "gr_rating": g["rating"], "gr_date": _gd,
+                                     "rating_note": f"goratings {g['rating']}（批次新增）"})
+                    r["opp_id"] = new_id
+                append_match({
+                    "id": str(uuid.uuid4()), "date": r["date"].isoformat(), "event": r["event"],
+                    "taiwan_num": r["me_num"], "taiwan_name": r["me_name"], "taiwan_rating": r["me_rating"],
+                    "opp_id": r["opp_id"], "opp_name": r["opp_name"], "opp_nationality": r["opp_nat"],
+                    "opp_rating": r["opp_rating"], "opp_is_estimate": r["opp_est"],
+                    "time_control": r["time_control"], "base_win_prob": r["base_p"], "system_win_prob": r["adj_p"],
+                    "my_prediction": "", "my_prob": "", "pre_game": str(r["pre"]).upper(),
+                    "start_time": (r["start"] or bc.DEFAULT_START).strftime("%H:%M"),
+                    "created_at": now.strftime("%Y-%m-%d %H:%M"),
+                    "category": r["category"], "rating_correction": r["corr"], "source": "批次",
+                    "opp_birth_year": r.get("opp_by") or "",
+                })
+                saved += 1
+            st.session_state.pop("batch_text", None)
+            st.session_state["batch_msg"] = f"✅ 已新增 {saved} 盤預測，已鎖定存檔"
+            st.rerun()
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Tab 1：新增對局
@@ -636,33 +704,48 @@ with tab_stats:
         df_c["sys_pred_tw"] = df_c["system_win_prob"] > 50
         df_c["my_pred_tw"]  = df_c["my_prediction"] == "台灣選手勝"
         df_c["sys_correct"] = df_c["sys_pred_tw"] == df_c["tw_win"].astype(bool)
-        df_c["my_correct"]  = (df_c["my_pred_tw"] == df_c["tw_win"].astype(bool)).where(df_c["my_prediction"] != "五五波")
+        df_c["my_correct"]  = (df_c["my_pred_tw"] == df_c["tw_win"].astype(bool)).where(df_c["my_prediction"].isin(["台灣選手勝", "對手勝"]))
         df_c["brier"]       = ((df_c["system_win_prob"] / 100) - df_c["tw_win"]) ** 2
         df_c["rating_diff"] = df_c["taiwan_rating"] - df_c["opp_rating"]
         n = len(df_c)
 
-        # ── 三方比較（只算賽前預測）──
-        st.markdown("### 🏁 三方比較：我 vs 系統 vs 射飛鏢")
+        df_c["mine"] = df_c["my_prediction"].isin(["台灣選手勝", "對手勝", "五五波"])
         pre = df_c[df_c["pre_game"]]
+
+        # ── 電腦預測準確度（主角）──
+        st.markdown("### 🤖 電腦預測準不準")
         if pre.empty:
-            st.info("還沒有賽前預測的完成對局")
+            st.info("還沒有賽前預測、已有結果的對局")
         else:
-            # 三方一律用「同一批盤」比較（Muse 稽核）：命中率用我沒押五五波的盤；Brier 用我有給信心的盤
-            hit_set = pre[pre["my_prediction"] != "五五波"]
-            bri_set = pre[pre["my_prob"].notna()]
+            def _acc(d):
+                return {"盤數": len(d),
+                        "命中率": f"{((d['system_win_prob'] > 50) == d['tw_win'].astype(bool)).mean()*100:.1f}%",
+                        "Brier": f"{(((d['system_win_prob'] / 100) - d['tw_win']) ** 2).mean():.3f}",
+                        "我方實際勝率": f"{d['tw_win'].mean()*100:.1f}%",
+                        "電腦預測平均勝率": f"{d['system_win_prob'].mean():.1f}%"}
+            acc_rows = [{"類別": "全部", **_acc(pre)}]
+            for cat in ["國內", "國際"]:
+                d = pre[pre["category"] == cat]
+                if len(d):
+                    acc_rows.append({"類別": cat, **_acc(d)})
+            st.dataframe(pd.DataFrame(acc_rows), hide_index=True, use_container_width=True)
+            st.caption("Brier 越低越準（0.25 等於每盤都說五五波）。「預測平均勝率」和「實際勝率」差很多，代表電腦系統性高估或低估我方。"
+                       f"賽後補登或時間不明的 {len(df_c) - len(pre)} 盤不列入。")
+
+        # ── 我 vs 電腦（只看我有押的盤）──
+        mine = pre[pre["mine"]]
+        if len(mine):
+            st.markdown("### 🧑 我 vs 電腦（只算我有押的盤）")
+            hit_set = mine[mine["my_prediction"] != "五五波"]
+            bri_set = mine[mine["my_prob"].notna()]
             hit = lambda pred_tw, d: f"{(pred_tw == d['tw_win'].astype(bool)).mean()*100:.1f}%" if len(d) else "—"
             bri = lambda p, d: f"{(((p / 100) - d['tw_win']) ** 2).mean():.3f}" if len(d) else "—"
-            tbl = pd.DataFrame([
-                {"": "🧑 我", "命中率": hit(hit_set["my_prediction"] == "台灣選手勝", hit_set),
-                 "Brier": bri(bri_set["my_prob"], bri_set)},
-                {"": "🤖 系統（Elo）", "命中率": hit(hit_set["system_win_prob"] > 50, hit_set),
-                 "Brier": bri(bri_set["system_win_prob"], bri_set)},
+            st.dataframe(pd.DataFrame([
+                {"": "🧑 我", "命中率": hit(hit_set["my_prediction"] == "台灣選手勝", hit_set), "Brier": bri(bri_set["my_prob"], bri_set)},
+                {"": "🤖 電腦", "命中率": hit(hit_set["system_win_prob"] > 50, hit_set), "Brier": bri(bri_set["system_win_prob"], bri_set)},
                 {"": "🎯 射飛鏢", "命中率": "50%（期望值）" if len(hit_set) else "—", "Brier": "0.250" if len(bri_set) else "—"},
-            ])
-            st.dataframe(tbl, hide_index=True, use_container_width=True)
-            st.caption(f"命中率：{len(hit_set)} 盤（我沒押五五波的）；Brier：{len(bri_set)} 盤（我有給五檔信心的，舊紀錄沒有）。"
-                       "三方都用同一批盤比。Brier 越低越準：0 是全對、0.25 等於每盤都說五五波，還會懲罰「很有把握卻猜錯」。"
-                       f"賽後補登或時間不明的 {len(df_c) - len(pre)} 盤不列入。")
+            ]), hide_index=True, use_container_width=True)
+            st.caption(f"命中率：{len(hit_set)} 盤；Brier：{len(bri_set)} 盤（有五檔信心的）。兩邊用同一批盤比。")
 
         # ── 基本指標 ──
         st.markdown("### 基本指標")
@@ -671,11 +754,11 @@ with tab_stats:
         sc1.metric("總對局數", n)
         sc2.metric("台灣實際勝率", f"{df_c['tw_win'].mean()*100:.1f}%")
         sc3.metric("系統準確率", f"{df_c['sys_correct'].mean()*100:.1f}%")
-        sc4.metric("我的準確率", f"{df_c['my_correct'].mean()*100:.1f}%")
+        sc4.metric("我的準確率", f"{df_c['my_correct'].mean()*100:.1f}%" if df_c["my_correct"].notna().any() else "—")
         sc5.metric("Brier Score", f"{df_c['brier'].mean():.3f}", help="越低越準")
 
         # ── 分歧盤 ──
-        diverge = df_c[(df_c["sys_pred_tw"] != df_c["my_pred_tw"]) & (df_c["my_prediction"] != "五五波")]
+        diverge = df_c[(df_c["sys_pred_tw"] != df_c["my_pred_tw"]) & df_c["my_prediction"].isin(["台灣選手勝", "對手勝"])]
         st.markdown("### 🔑 分歧盤分析")
         if len(diverge) == 0:
             st.info("目前無分歧盤")
@@ -838,12 +921,12 @@ with tab_stats:
             bg     = "#fff" if i%2==0 else "#f3f6fd"
             res    = m["actual_result"]
             sys_ok = (m["system_win_prob"]>50) == (res=="台灣選手勝")
-            my_ok  = None if m["my_prediction"] == "五五波" else (m["my_prediction"]=="台灣選手勝") == (res=="台灣選手勝")
+            my_ok  = None if m["my_prediction"] not in ("台灣選手勝", "對手勝") else (m["my_prediction"]=="台灣選手勝") == (res=="台灣選手勝")
             badge  = '<span class="badge-win">台灣勝</span>' if res=="台灣選手勝" else '<span class="badge-lose">對手勝</span>'
             r_html += (f'<tr style="background:{bg}"><td>{m["date"]}</td><td>{m["event"]}</td>'
                        f'<td>{m["taiwan_name"]}</td><td>{m["opp_name"]} ({m["opp_nationality"]})</td>'
                        f'<td class="c">{m["system_win_prob"]}% {"✅" if sys_ok else "❌"}</td>'
-                       f'<td class="c">{"五五" if my_ok is None else ("台灣" if m["my_prediction"]=="台灣選手勝" else "對手")} {"" if my_ok is None else ("✅" if my_ok else "❌")}</td>'
+                       f'<td class="c">{("五五" if m["my_prediction"] == "五五波" else "—") if my_ok is None else ("台灣" if m["my_prediction"]=="台灣選手勝" else "對手")} {"" if my_ok is None else ("✅" if my_ok else "❌")}</td>'
                        f'<td class="c">{badge}</td></tr>')
         r_html += "</tbody></table></div>"
         st.html(r_html)
