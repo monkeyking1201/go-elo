@@ -310,3 +310,81 @@ def history_keys() -> set:
         return set()
     k = vals[0].index("匯入鍵")
     return {r[k].strip() for r in vals[1:] if k < len(r) and r[k].strip()}
+
+
+# ─── 預測自動對答案（正式賽匯入後呼叫）────────────────────────────────────────
+def autofill_predictions(results: list):
+    """
+    results: [{"date", "winner", "loser", "winner_num", "loser_num"}]（剛匯入的正式賽；號碼＝選手表號碼）
+    在預測表 Matches 找「還沒填結果、日期相同（找不到再放寬 ±1 天）、雙方姓名相同」的預測，
+    配對唯一才自動填；同一盤對到多筆預測、或一筆預測對到多盤，都列給教練手動確認（Muse 稽核意見）。
+    回傳 (已填 list, 待確認 list)
+    """
+    from datetime import date as _d, timedelta
+    import goratings as gr
+    ss = open_spreadsheet()
+    try:
+        ws = ss.worksheet("Matches")
+    except gspread.exceptions.WorksheetNotFound:
+        return [], []
+    vals = api_call_with_retry(ws.get_all_values)
+    if not vals:
+        return [], []
+    h = vals[0]
+    need = ["date", "taiwan_num", "taiwan_name", "opp_name", "actual_result"]
+    if any(c not in h for c in need):
+        return [], []
+    ci = {c: h.index(c) for c in need}
+    open_rows = []
+    for i, r in enumerate(vals[1:], start=2):
+        r = r + [""] * (len(h) - len(r))
+        if r[ci["actual_result"]].strip():
+            continue
+        try:
+            d = _d.fromisoformat(r[ci["date"]].strip()[:10])
+        except ValueError:
+            continue
+        try:
+            tw_num = int(r[ci["taiwan_num"]])
+        except ValueError:
+            tw_num = None
+        open_rows.append({"row": i, "date": d, "tw_num": tw_num, "tw": gr.norm(r[ci["taiwan_name"]]),
+                          "opp": gr.norm(r[ci["opp_name"]]),
+                          "label": f"{r[ci['date']]} {r[ci['taiwan_name']]} vs {r[ci['opp_name']]}"})
+
+    def same_game(o, g):
+        # 台灣方用選手號碼對（Muse：不要只靠姓名），對手方用繁簡正規化後的姓名
+        for tw_name, tw_num, opp in ((g["winner"], g.get("winner_num"), g["loser"]),
+                                     (g["loser"], g.get("loser_num"), g["winner"])):
+            tw_ok = (o["tw_num"] == tw_num) if (o["tw_num"] is not None and tw_num is not None) else (o["tw"] == gr.norm(tw_name))
+            if tw_ok and o["opp"] == gr.norm(opp):
+                return True
+        return False
+
+    def cands(g, slack):
+        return [o for o in open_rows if same_game(o, g) and abs((o["date"] - g["date"]).days) <= slack]
+
+    match = [cands(g, 0) for g in results]          # 每盤對到哪些預測（只有同一天才可能自動填）
+    near = [cands(g, 1) if not m else [] for g, m in zip(results, match)]
+    hits_per_row = {}
+    for c in match:
+        for o in c:
+            hits_per_row[o["row"]] = hits_per_row.get(o["row"], 0) + 1
+    filled, review = [], []
+    for g, c, nr in zip(results, match, near):
+        if not c:
+            if nr:          # 只在 ±1 天找到：可能是連戰的另一盤，一律請教練確認
+                review.append(f"{g['date']} {g['winner']} 勝 {g['loser']}：只找到日期差一天的預測"
+                              f"（{'、'.join(o['label'] for o in nr)}），請到預測頁確認後手動填")
+            continue
+        if len(c) == 1 and hits_per_row[c[0]["row"]] == 1:          # 雙向唯一才自動填
+            o = c[0]
+            tw_won = (o["tw_num"] == g.get("winner_num")) if (o["tw_num"] is not None and g.get("winner_num") is not None) \
+                else (gr.norm(g["winner"]) == o["tw"])
+            res = "台灣選手勝" if tw_won else "對手勝"
+            api_call_with_retry(ws.update_cell, o["row"], ci["actual_result"] + 1, res)
+            filled.append(f"{o['label']} → {res}")
+        else:
+            review.append(f"{g['date']} {g['winner']} 勝 {g['loser']}：對到 {len(c)} 筆預測，"
+                          "或同一筆預測對到多盤，請到預測頁手動填")
+    return filled, review
