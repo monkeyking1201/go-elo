@@ -116,6 +116,26 @@ def settle_matches(pairs: list, week, game_type, notes=None, keys=None):
     players_ws = ss.worksheet(SHEET_PLAYERS)
     history_ws = ss.worksheet(SHEET_HISTORY)
 
+    # 冪等保護（Muse 稽核）：有匯入鍵的盤，History 已經有同鍵、或同批重複的，一律略過不再計分
+    if any(keys):
+        hv = api_call_with_retry(history_ws.get_all_values)
+        kc = hv[0].index("匯入鍵") if hv and "匯入鍵" in hv[0] else None
+        done = {r[kc].strip() for r in hv[1:] if kc is not None and kc < len(r) and r[kc].strip()}
+        keep = []
+        for i, k in enumerate(keys):
+            if k and k in done:
+                continue
+            if k:
+                done.add(k)
+            keep.append(i)
+        if len(keep) < n:
+            pairs = [pairs[i] for i in keep]
+            weeks, gtypes = [weeks[i] for i in keep], [gtypes[i] for i in keep]
+            notes, keys = [notes[i] for i in keep], [keys[i] for i in keep]
+            n = len(pairs)
+        if n == 0:
+            return False, ["這些對局都已經結算過了，沒有重複計分"]
+
     records = api_call_with_retry(players_ws.get_all_records)
     df = pd.DataFrame(records)
     df["號碼"] = df["號碼"].astype(int)
@@ -239,3 +259,54 @@ def apply_init(rows: list):
         s = by_num.get(int(r["號碼"]))
         if s and int(s["建議等級分"]) != int(s["目前等級分"]):
             api_call_with_retry(ws.update_cell, i + 2, c, int(s["建議等級分"]))
+
+
+# ─── 排名賽 ──────────────────────────────────────────────────────────────────
+SHEET_RANKING = "排名賽"
+
+
+def _ranking_ws():
+    import ranking_core as rc
+    ss = open_spreadsheet()
+    try:
+        ws = ss.worksheet(SHEET_RANKING)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = api_call_with_retry(ss.add_worksheet, title=SHEET_RANKING, rows=500, cols=len(rc.SHEET_COLS))
+        api_call_with_retry(ws.update, values=[rc.SHEET_COLS], range_name="A1")
+    return ws
+
+
+def load_ranking() -> list:
+    """排名賽全部列（dict）"""
+    ws = _ranking_ws()
+    return api_call_with_retry(ws.get_all_records)
+
+
+def save_event(name: str, rows: list):
+    """把某個賽事的所有列整批換成 rows，其他賽事不動（一次清空＋一次寫入）"""
+    import ranking_core as rc
+    ws = _ranking_ws()
+    others = [r for r in api_call_with_retry(ws.get_all_records) if str(r["賽事"]) != name]
+    allrows = others + rows
+    values = [rc.SHEET_COLS] + [[r.get(c, "") for c in rc.SHEET_COLS] for r in allrows]
+    api_call_with_retry(ws.clear)
+    api_call_with_retry(ws.update, values=values, range_name="A1")
+
+
+def latest_week() -> str:
+    """History 裡最晚的「對局週」（用來檢查結算順序有沒有倒流）"""
+    vals = load_history_raw()
+    if not vals or "對局週" not in vals[0]:
+        return ""
+    k = vals[0].index("對局週")
+    weeks = [r[k].strip() for r in vals[1:] if k < len(r) and r[k].strip()]
+    return max(weeks) if weeks else ""
+
+
+def history_keys() -> set:
+    """History 裡所有匯入鍵（排名賽靠它判斷哪幾盤已結算）"""
+    vals = load_history_raw()
+    if not vals or "匯入鍵" not in vals[0]:
+        return set()
+    k = vals[0].index("匯入鍵")
+    return {r[k].strip() for r in vals[1:] if k < len(r) and r[k].strip()}
