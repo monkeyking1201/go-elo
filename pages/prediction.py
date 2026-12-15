@@ -420,7 +420,9 @@ def _claude_locks():
     """v1 上網站前，Claude 在賽前另外鎖定（有時間戳）的數字"""
     out = {}
     try:
-        df = pd.read_csv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "model", "claude_locks.csv"))
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _p = next((x for x in (os.path.join(_root, "model", "claude_locks.csv"), os.path.join(_root, "claude_locks.csv")) if os.path.isfile(x)))
+        df = pd.read_csv(_p)
         for _, l in df.iterrows():
             out[(str(l["date"]), gr.norm(l["a"]), gr.norm(l["b"]))] = float(l["claude_prob"])
     except Exception:
