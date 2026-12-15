@@ -12,7 +12,8 @@ import os
 from functools import lru_cache
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(HERE, "model", "claude_model.json")
+MODEL_PATH = next((p for p in (os.path.join(HERE, "model", "claude_model.json"), os.path.join(HERE, "claude_model.json"))
+                   if os.path.isfile(p)), os.path.join(HERE, "model", "claude_model.json"))   # 放在 model/ 或專案根目錄都可以
 MODEL_VERSION = "v1"
 
 
