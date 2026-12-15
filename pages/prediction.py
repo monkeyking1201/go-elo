@@ -415,6 +415,26 @@ player_opts = (
 
 st.title("🎯 勝負預測系統")
 
+@st.cache_data(ttl=600)
+def _claude_locks():
+    """v1 上網站前，Claude 在賽前另外鎖定（有時間戳）的數字"""
+    out = {}
+    try:
+        df = pd.read_csv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "model", "claude_locks.csv"))
+        for _, l in df.iterrows():
+            out[(str(l["date"]), gr.norm(l["a"]), gr.norm(l["b"]))] = float(l["claude_prob"])
+    except Exception:
+        pass
+    return out
+
+
+def claude_eff(m):
+    """這盤算 Claude 的哪個數字：v0（只是 Elo 的複本）不算，改用場外鎖定的；都沒有就是 None"""
+    if str(m.get("model_version", "")).startswith("v0") or not m.get("model_version"):
+        return _claude_locks().get((str(m["date"])[:10], gr.norm(m["taiwan_name"]), gr.norm(m["opp_name"])))
+    return m.get("claude_prob")
+
+
 tab_upcoming, tab_new, tab_batch, tab_pending, tab_stats, tab_opps, tab_cfg = st.tabs(
     ["🔮 賽前預測","📝 新增對局","📥 批次新增","⏳ 待填結果","📊 統計","👥 對手庫","⚙️ 設定"]
 )
@@ -438,7 +458,7 @@ with tab_upcoming:
             return f"{x:.0f}%" if x is not None else "—"
         rows_up = []
         for m in sorted(_up, key=lambda x: (str(x["date"]), str(x.get("start_time", "")))):
-            elo, cl, mu = m["system_win_prob"], m.get("claude_prob"), m.get("muse_prob")
+            elo, cl, mu = m["system_win_prob"], claude_eff(m), m.get("muse_prob")
             vals = [v for v in (elo, cl, mu) if v is not None]
             rows_up.append({
                 "日期": str(m["date"])[:10], "開賽": m.get("start_time", ""), "賽事": m["event"],
@@ -482,7 +502,7 @@ with tab_batch:
             base_p, adj_p = calc_win_prob(r["me_rating"], r["opp_rating"] + r["corr"], r["opp_est"], settings=settings)
             r["base_p"], r["adj_p"] = base_p, adj_p
             r["pre"] = bc.is_pre_game(r["date"], r["start"], now)
-            r["claude_p"] = pm.claude_prob(adj_p)
+            r["claude_p"], r["claude_v"] = pm.claude_prob(adj_p, r["me_name"], r["opp_name"], r.get("me_id", ""), r.get("opp_id", ""))
             preview.append({"行": r["line"], "狀態": "✅" + ("" if r["pre"] else "（已過開賽時間：記為賽後補登）"),
                             "日期": r["date"].isoformat(), "賽事": r["event"], "我方／甲方": f"{r['me_name']} {r['me_rating']}",
                             "對手／乙方": f"{r['opp_name']} {r['opp_rating']}" + (f"（+{r['corr']} 校正）" if r["corr"] else ""),
@@ -518,7 +538,7 @@ with tab_batch:
                     "category": r["category"], "rating_correction": r["corr"], "source": "批次",
                     "opp_birth_year": r.get("opp_by") or "",
                     "claude_prob": r["claude_p"], "muse_prob": r["muse"] if r.get("muse") is not None else "",
-                    "model_version": pm.MODEL_VERSION, "locked_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                    "model_version": r["claude_v"], "locked_at": now.strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 saved += 1
             st.session_state.pop("batch_text", None)
@@ -698,6 +718,7 @@ with tab_new:
             if not match_event.strip():
                 st.error("請填入賽事名稱")
             else:
+                _cp = pm.claude_prob(adj_p, tw_name, opp_data["name"], "", "GR:" + str(opp_data.get("gr_id", "")) if opp_data.get("gr_id") else "")
                 rec = {
                     "id": str(uuid.uuid4()),
                     "date": match_date.isoformat(),
@@ -718,7 +739,7 @@ with tab_new:
                     "pre_game": str(is_pre).upper(),
                     "start_time": start_t.strftime("%H:%M"),
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    "claude_prob": pm.claude_prob(adj_p), "model_version": pm.MODEL_VERSION,
+                    "claude_prob": _cp[0], "model_version": _cp[1],
                     "locked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "taiwan_birth_year": tw_by if tw_by > 0 else "",
                     "opp_birth_year": opp_data.get("birth_year") or "",
@@ -764,34 +785,61 @@ with tab_pending:
 with tab_stats:
     completed_all = [m for m in matches if m["actual_result"]]
 
-    # ── AI 預測比賽：基準 Elo vs Claude 模型 vs Muse（同一批賽前鎖定的盤）──
-    st.markdown("### 🏆 AI 預測比賽")
-    _ai = pd.DataFrame([m for m in completed_all if m.get("pre_game") and m.get("claude_prob") is not None])
+    # ── AI 預測比賽：基準 Elo vs Claude vs Muse（同一批賽前鎖定的盤）──
+    import math
+    _rows = []
+    for m in completed_all:
+        if not m.get("pre_game"):
+            continue
+        _rows.append({**m, "claude_eff": claude_eff(m)})
+    _ai = pd.DataFrame(_rows)
+    st.markdown("### 🏆 目前誰比較準")
     if _ai.empty:
-        st.info("還沒有賽前鎖定、已有結果的 AI 預測。排程每晚送進來、隔天對完答案後，這裡就會開始累積。")
+        st.info("還沒有賽前鎖定、已有結果的盤。排程每晚送進來、隔天對完答案後，這裡就會開始累積。")
     else:
         _ai["y"] = (_ai["actual_result"] == "台灣選手勝").astype(int)
-        import math
-        def _score(p, y):
-            p = p.clip(1, 99) / 100
-            return {"命中率": f"{((p > .5) == y.astype(bool)).mean()*100:.1f}%" if len(p) else "—",
-                    "Brier": f"{((p - y) ** 2).mean():.3f}",
-                    "Log loss": f"{(-(y * p.map(math.log) + (1 - y) * (1 - p).map(math.log))).mean():.3f}"}
-        groups = [("全部", _ai), ("台灣相關", _ai[_ai["category"] != "觀察"]), ("觀察組", _ai[_ai["category"] == "觀察"])]
-        rows_ai = []
-        for gname, d in groups:
-            if d.empty:
-                continue
-            both = d[d["muse_prob"].notna()]
-            rows_ai.append({"範圍": gname, "預測者": "📐 基準 Elo", "盤數": len(d), **_score(d["system_win_prob"], d["y"])})
-            rows_ai.append({"範圍": gname, "預測者": "🤖 Claude 模型", "盤數": len(d), **_score(d["claude_prob"], d["y"])})
-            if len(both):
-                rows_ai.append({"範圍": gname, "預測者": "🧚 Muse（她有預測的盤）", "盤數": len(both), **_score(both["muse_prob"], both["y"])})
-                rows_ai.append({"範圍": gname, "預測者": "　└ 同一批盤的 Claude", "盤數": len(both), **_score(both["claude_prob"], both["y"])})
-                rows_ai.append({"範圍": gname, "預測者": "　└ 同一批盤的基準 Elo", "盤數": len(both), **_score(both["system_win_prob"], both["y"])})
-        st.dataframe(pd.DataFrame(rows_ai), hide_index=True, use_container_width=True)
-        st.caption("Brier、Log loss 越低越準（每盤都說五五波：Brier 0.250、Log loss 0.693）。比較 Muse 時要看「同一批盤」的列。"
-                   f"Claude 模型版本：{', '.join(sorted(_ai['model_version'].astype(str).unique()))}（v0-elo 等於基準 Elo，回測通過的修正項才會換上）。")
+        for c in ("system_win_prob", "claude_eff", "muse_prob"):
+            _ai[c] = pd.to_numeric(_ai[c], errors="coerce")
+        _ai["ens_a"] = (_ai["claude_eff"] + _ai["muse_prob"]) / 2
+        _ai["ens_b"] = (_ai["claude_eff"] + _ai["system_win_prob"]) / 2
+        WHO = [("📐 Elo", "system_win_prob"), ("🤖 Claude", "claude_eff"), ("🧚 Muse", "muse_prob")]
+        _sc = st.radio("範圍", ["全部", "台灣相關", "觀察組"], horizontal=True, key="ai_scope")
+        d = _ai if _sc == "全部" else _ai[(_ai["category"] != "觀察") if _sc == "台灣相關" else (_ai["category"] == "觀察")]
+        common = d.dropna(subset=[c for _, c in WHO])
+        if common.empty:
+            st.info("這個範圍還沒有三方都有預測的盤。")
+        else:
+            y = common["y"].values
+            br = {lbl: float((((common[c] / 100) - y) ** 2).mean()) for lbl, c in WHO}
+            err = pd.DataFrame({lbl: (common[c] / 100 - y).abs() for lbl, c in WHO})
+            closest = err.idxmin(axis=1).value_counts()
+            ranking = sorted(br, key=br.get)
+            cols = st.columns(len(WHO))
+            for i, lbl in enumerate(ranking):
+                cols[i].metric(("🥇 " if i == 0 else "") + lbl, f"{br[lbl]:.3f}",
+                               help="平均誤差分數（Brier），越低越準；每盤都說五五波＝0.250")
+                cols[i].caption(f"最接近答案 {int(closest.get(lbl, 0))} 次")
+            n = len(common)
+            st.caption(f"三方都有賽前預測的 {n} 盤。Brier 越低越準。"
+                       + ("盤數還很少，只看得出方向，不能下結論；我們事先約定 1,000 盤（或差距在統計上確定）才算定案。" if n < 1000 else ""))
+            with st.expander("詳細數字（含兩種平均、Log loss、命中率）"):
+                def _score(p, yy):
+                    p = (p.clip(1, 99) / 100); yy = yy.astype(int)
+                    return {"盤數": len(p), "Brier": round(float(((p - yy) ** 2).mean()), 3),
+                            "Log loss": round(float((-(yy * p.map(math.log) + (1 - yy) * (1 - p).map(math.log))).mean()), 3),
+                            "命中率": f"{((p > .5) == yy.astype(bool)).mean()*100:.0f}%"}
+                det = [{"預測者": lbl, **_score(common[c], common["y"])} for lbl, c in
+                       WHO + [("平均A（Claude＋Muse）", "ens_a"), ("平均B（Claude＋Elo）", "ens_b")]]
+                det.append({"預測者": "🎯 射飛鏢（全猜五五波）", "盤數": n, "Brier": 0.25, "Log loss": 0.693, "命中率": "—"})
+                st.dataframe(pd.DataFrame(det), hide_index=True, use_container_width=True)
+                st.caption("Log loss 是事先約定的主指標（對「很有把握卻猜錯」罰得更重），Brier 為輔。"
+                           f"Claude 目前用的模型：{pm.model_info()['version']}（分數資料到 {pm.model_info()['built']}）。")
+            with st.expander("每一盤"):
+                per = common[["date", "event", "taiwan_name", "opp_name", "actual_result", "system_win_prob", "claude_eff", "muse_prob"]].copy()
+                per["actual_result"] = [m_t if r == "台灣選手勝" else m_o for r, m_t, m_o in zip(per["actual_result"], per["taiwan_name"], per["opp_name"])]
+                per.columns = ["日期", "賽事", "甲方", "乙方", "勝者", "📐 Elo", "🤖 Claude", "🧚 Muse"]
+                st.dataframe(per.sort_values("日期", ascending=False), hide_index=True, use_container_width=True)
+    st.divider()
 
     completed = [m for m in completed_all if m.get("category") != "觀察"]   # 下面的舊統計只看台灣選手
 
