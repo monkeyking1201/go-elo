@@ -58,6 +58,17 @@ def parse_lines(text: str, today: date) -> list:
     return out
 
 
+NAT_CODE = {"台": "台灣", "中": "中國", "韓": "韓國", "日": "日本"}
+
+
+def split_manual(name: str):
+    """「蕭正浩@台3300」→ ("蕭正浩", "台灣", 3300)：名單上找不到的人，手動給國籍與分數（例如 goratings 個人頁的最新分數）"""
+    m = re.match(r"^(.+?)@([台中韓日])(\d{4})$", str(name).strip())
+    if not m:
+        return str(name).strip(), None, None
+    return m.group(1).strip(), NAT_CODE[m.group(2)], int(m.group(3))
+
+
 def _gr_unique(gr_players: list, key: str):
     hits = [g for g in gr_players if gr.norm(g["name_zh"]) == key or (g.get("name_en") and gr.norm(g["name_en"]) == key)]
     return hits
@@ -81,31 +92,51 @@ def resolve(rows: list, players: list, opponents: list, gr_players: list, correc
         if r["error"]:
             continue
         r["swapped"] = False
-        if gr.norm(r["me"]) not in pl and gr.norm(r["opp"]) in pl:
+        me_n, me_nat, me_r = split_manual(r["me"])
+        op_n, op_nat, op_r = split_manual(r["opp"])
+        if gr.norm(me_n) not in pl and (gr.norm(op_n) in pl or (op_nat == "台灣" and me_nat != "台灣")):
             r["me"], r["opp"], r["swapped"] = r["opp"], r["me"], True
+            me_n, me_nat, me_r, op_n, op_nat, op_r = op_n, op_nat, op_r, me_n, me_nat, me_r
             if r.get("muse") is not None:
                 r["muse"] = round(100 - r["muse"], 1)
-        me = pl.get(gr.norm(r["me"]))
-        if not me:                                       # 觀察組：國外對國外
+        me = pl.get(gr.norm(me_n))
+        if not me:                                       # 我方不在選手表：兩邊都用 goratings（或手動分數）
             sides = []
-            for nm in (r["me"], r["opp"]):
+            for nm, nat, rt in ((me_n, me_nat, me_r), (op_n, op_nat, op_r)):
+                if rt is not None:
+                    sides.append({"id": "", "name": nm, "nat": nat, "rating": rt, "src": "手動分數"})
+                    continue
                 hits = _gr_unique(gr_players, gr.norm(nm))
                 if len(hits) != 1:
                     r["error"] = (f"goratings 有 {len(hits)} 位「{nm}」，請改寫成完整姓名或英文名" if hits
-                                  else f"選手表和 goratings 都找不到「{nm}」")
+                                  else f"選手表和 goratings 都找不到「{nm}」（可寫成「{nm}@台3300」手動給國籍和分數）")
                     break
-                sides.append(hits[0])
+                g = hits[0]
+                sides.append({"id": g["id"], "name": gr.display_name(g), "nat": gr.CC_NAME.get(g["cc"], "其他"),
+                              "rating": int(g["rating"]), "src": "goratings"})
             if r["error"]:
                 continue
             a, b = sides
-            r.update(me_num="", me_id=f"GR:{a['id']}", me_name=gr.display_name(a), me_rating=int(a["rating"]),
-                     opp_name=gr.display_name(b), opp_rating=int(b["rating"]), opp_nat=gr.CC_NAME.get(b["cc"], "其他"),
-                     me_nat=gr.CC_NAME.get(a["cc"], "其他"), opp_est=False, opp_source="goratings（觀察組）",
-                     category="觀察", corr=0, opp_id=f"GR:{b['id']}", opp_by=0)
+            if b["nat"] == "台灣" and a["nat"] != "台灣":   # 台灣選手一律當甲方
+                a, b = b, a
+                r["swapped"] = not r["swapped"]
+                if r.get("muse") is not None:
+                    r["muse"] = round(100 - r["muse"], 1)
+            tw_rel = "台灣" in (a["nat"], b["nat"])
+            r.update(me_num="", me_id=f"GR:{a['id']}" if a["id"] else "", me_name=a["name"], me_rating=a["rating"],
+                     opp_name=b["name"], opp_rating=b["rating"], opp_nat=b["nat"], me_nat=a["nat"], opp_est=False,
+                     opp_source=("goratings" if b["src"] == "goratings" else "手動分數") + ("" if tw_rel else "（觀察組）"),
+                     category=("國際" if a["nat"] != b["nat"] else "國內") if tw_rel else "觀察",
+                     corr=0, opp_id=f"GR:{b['id']}" if b["id"] else "", opp_by=0)
             continue
+        r["me"], r["opp"] = me_n, op_n
         r.update(me_num=int(me["號碼"]), me_name=str(me["姓名"]), me_rating=int(me["等級分"]))
         key = gr.norm(r["opp"])
-        if key in pl:                                    # 國內：對手也在選手表，用教練的分數
+        if op_r is not None:                             # 手動給的國籍和分數
+            intl = op_nat != "台灣"
+            r.update(opp_name=op_n, opp_rating=op_r, opp_nat=op_nat, opp_est=False, opp_source="手動分數",
+                     category="國際" if intl else "國內", corr=correction if intl else 0, opp_id="", opp_by=0)
+        elif key in pl:                                    # 國內：對手也在選手表，用教練的分數
             p = pl[key]
             r.update(opp_name=str(p["姓名"]), opp_rating=int(p["等級分"]), opp_nat="台灣", opp_est=False,
                      opp_source="選手表", category="國內", corr=0, opp_id=f"P{int(p['號碼'])}", opp_by=0)
