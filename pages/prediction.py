@@ -104,6 +104,28 @@ def ensure_col(ws, col_name):
         except Exception:
             pass  # 若仍失敗則靜默跳過，birth_year 欄不會出現在舊資料中
 
+def ensure_cols(ws, names):
+    """一次補齊標題列缺的欄位（只讀一次標題列），回傳最新標題列。Google 每分鐘讀寫次數有上限，批次存檔要省著用"""
+    hdrs = api_retry(ws.row_values, 1)
+    missing = [c for c in names if c not in hdrs]
+    if missing:
+        new = hdrs + missing
+        cc = ws.col_count() if callable(ws.col_count) else ws.col_count
+        if cc < len(new):
+            api_retry(ws.resize, cols=max(len(new), 26))
+        api_retry(ws.update, values=[new], range_name="A1")
+        hdrs = new
+    return hdrs
+
+
+def _clear_data_caches():
+    """只清對局、對手的快取（不要清掉 goratings 排名，否則下一次重跑又要整份重抓重寫）"""
+    for f in ("load_matches", "load_opponents"):
+        fn = globals().get(f)
+        if fn is not None and hasattr(fn, "clear"):
+            fn.clear()
+
+
 # ─── 資料讀取 ─────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=30)
 def load_opponents():
@@ -250,6 +272,17 @@ def delete_opponent_row(opp_id):
             api_retry(ws.delete_rows, i + 1)
             st.cache_data.clear()
             return
+
+def append_rows_bulk(sheet, base_hdrs, all_hdrs, records, defaults=None):
+    """多列一次寫入：開一次工作表、補一次欄位、append_rows 一次"""
+    if not records:
+        return
+    ws = get_ws(sheet, base_hdrs)
+    hdrs = ensure_cols(ws, all_hdrs)
+    rows = [[{**(defaults or {}), **r}.get(h, "") for h in hdrs] for r in records]
+    api_retry(ws.append_rows, rows, value_input_option="RAW")
+    _clear_data_caches()
+
 
 def append_match(m):
     ws = get_ws("Matches", MATCH_HDRS[:17])
@@ -514,7 +547,7 @@ with tab_batch:
         st.caption(f"國際賽校正：外國對手 +{corr}（用 {len(corr_pairs)} 位兩邊都有的台灣選手取中位數，只用在預測，等級分不變）")
         ok_rows = [r for r in rows if not r["error"]]
         if ok_rows and st.button(f"💾 新增這 {len(ok_rows)} 盤", type="primary", key="btn_batch_save"):
-            saved, new_ids = 0, {}
+            saved, new_ids, new_opps, new_matches = 0, {}, [], []
             for r in ok_rows:
                 if r.get("gr") is not None and r["gr"]["id"] in new_ids:   # 同一批裡同一位新對手只建一次
                     r["opp_id"] = new_ids[r["gr"]["id"]]
@@ -522,27 +555,29 @@ with tab_batch:
                     g = r["gr"]
                     new_id = str(uuid.uuid4())
                     new_ids[g["id"]] = new_id
-                    append_opponent({"id": new_id, "name": r["opp_name"], "nationality": r["opp_nat"],
-                                     "rating": r["opp_rating"], "is_estimate": False,
+                    new_opps.append({"id": new_id, "name": r["opp_name"], "nationality": r["opp_nat"],
+                                     "rating": r["opp_rating"], "is_estimate": "False",
                                      "birth_year": gr_birth_year(g["id"]) or "", "created_at": date.today().isoformat(),
                                      "gr_id": g["id"], "gr_rating": g["rating"], "gr_date": _gd,
                                      "rating_note": f"goratings {g['rating']}（批次新增）"})
                     r["opp_id"] = new_id
-                append_match({
+                new_matches.append({
                     "id": str(uuid.uuid4()), "date": r["date"].isoformat(), "event": r["event"],
                     "taiwan_num": r["me_num"], "taiwan_name": r["me_name"], "taiwan_rating": r["me_rating"],
                     "opp_id": r["opp_id"], "opp_name": r["opp_name"], "opp_nationality": r["opp_nat"],
-                    "opp_rating": r["opp_rating"], "opp_is_estimate": r["opp_est"],
+                    "opp_rating": r["opp_rating"], "opp_is_estimate": str(r["opp_est"]),
                     "time_control": r["time_control"], "base_win_prob": r["base_p"], "system_win_prob": r["adj_p"],
-                    "my_prediction": "", "my_prob": "", "pre_game": str(r["pre"]).upper(),
+                    "my_prediction": "", "my_prob": "", "actual_result": "", "pre_game": str(r["pre"]).upper(),
                     "start_time": (r["start"] or bc.DEFAULT_START).strftime("%H:%M"),
                     "created_at": now.strftime("%Y-%m-%d %H:%M"),
                     "category": r["category"], "rating_correction": r["corr"], "source": "批次",
-                    "opp_birth_year": r.get("opp_by") or "",
+                    "opp_birth_year": r.get("opp_by") or "", "taiwan_birth_year": "",
                     "claude_prob": r["claude_p"], "muse_prob": r["muse"] if r.get("muse") is not None else "",
                     "model_version": r["claude_v"], "locked_at": now.strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 saved += 1
+            append_rows_bulk("Opponents", OPPONENT_HDRS[:6], OPPONENT_HDRS, new_opps)
+            append_rows_bulk("Matches", MATCH_HDRS[:17], MATCH_HDRS, new_matches)
             st.session_state.pop("batch_text", None)
             st.session_state["batch_msg"] = f"✅ 已新增 {saved} 盤預測，已鎖定存檔"
             st.rerun()
