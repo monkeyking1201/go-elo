@@ -31,6 +31,7 @@ if "rk_result" in st.session_state:
 df_players = load_players()
 players = df_players.to_dict("records")
 names = {int(p["號碼"]): str(p["姓名"]) for p in players}
+names.update(rc.POSITION_NAMES)
 name_to_num = {v: k for k, v in names.items()}
 all_rows = load_ranking()
 hkeys = history_keys()
@@ -47,6 +48,15 @@ if not events:
         save_event(rc.SEED_NAME, rc.seed_event(name_to_num))
         st.session_state["rk_result"] = (True, ["已載入第八次排名賽：第一、四、五、七場標為已手動輸入，"
                                                 "第六、八、九場有 9 盤待結算"])
+        st.rerun()
+
+# ── 照片辨識好的賽事：還沒載入就給一個按鈕 ─────────────────────────
+if events and rc.ELITE3_NAME not in events:
+    miss = [v for v in rc.ELITE3_ROSTER.values() if isinstance(v, str) and v not in name_to_num]
+    if not miss and st.button("📥 載入「精英隊第三次排名賽」（照片辨識結果，有結果的都已輸入）", key="rk_seed_elite3"):
+        save_event(rc.ELITE3_NAME, rc.seed_elite3(name_to_num))
+        st.session_state["rk_event"] = rc.ELITE3_NAME
+        st.session_state["rk_result"] = (True, ["已載入精英隊第三次排名賽（只給你看總表，有結果的盤都標為已輸入）"])
         st.rerun()
 
 # ── 建立新排名賽 ────────────────────────────────────────────────
@@ -115,7 +125,7 @@ with tab_fill:
     st.caption("下完一盤就在「勝方」選勝者，按「💾 儲存」。日期可以不填（會記成今天），"
                "有填的話記到大概哪一天就夠。已進等級分的對局不會出現在這裡。")
     show_all = st.toggle("也顯示已進等級分的對局（只能看）", value=False, key="rk_show_all")
-    editable = [g for g in games if rc.status(g, hkeys) in ("還沒下", "待結算")]
+    editable = [g for g in games if rc.status(g, hkeys) in ("還沒下", "待結算") and not rc.is_position(g)]
     view = [g for g in games if rc.status(g, hkeys) != "輪空"] if show_all else editable
     view = sorted(view, key=lambda g: (g["場次"], g["甲籤"]))
     if not view:
