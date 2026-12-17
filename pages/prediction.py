@@ -1140,9 +1140,12 @@ with tab_opps:
                 with ec1:
                     new_r = st.number_input("等級分", value=int(o["rating"]), step=10, key=f"or_{i}")
                 with ec2:
-                    nat_opts = ["中國","韓國","日本","其他"]
+                    nat_opts = ["中國","韓國","日本","台灣","其他"]
+                    _nat = o.get("nationality") or "其他"
+                    if _nat not in nat_opts:
+                        nat_opts.append(_nat)
                     new_nat = st.selectbox("國籍", nat_opts,
-                                           index=nat_opts.index(o.get("nationality","其他")),
+                                           index=nat_opts.index(_nat),
                                            key=f"onat_{i}")
                 with ec3:
                     new_by2 = st.number_input("出生年份", 1960, 2015,
