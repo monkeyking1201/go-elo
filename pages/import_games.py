@@ -9,6 +9,7 @@ import streamlit as st
 import pandas as pd
 
 import elo_core as core
+import goratings as gr
 import import_core as imp
 from sheets_io import load_players, load_history_raw, add_players, settle_matches, autofill_predictions
 
@@ -81,6 +82,27 @@ if n_sus:
                "「請確認」預設勾選（同隊員近期有一盤備註空白的代號紀錄，可能是同一盤），請看一眼再決定。")
 
 # ── 名單裡沒有的人 ──────────────────────────────────────────────
+@st.cache_data(ttl=6 * 3600, show_spinner="讀取 goratings 排名…")
+def _gr_list():
+    for f in (gr.fetch_all, gr.fetch_vks):
+        try:
+            return f()
+        except Exception:
+            continue
+    return []
+
+
+GR = _gr_list()
+GR_OFF, _gr_pairs = gr.team_offset(GR, players) if GR else (0, [])
+
+
+def gr_match(name):
+    """外國選手：goratings 名字唯一對上才算（繁簡、空格都正規化）"""
+    k = gr.norm(name)
+    hits = [g for g in GR if gr.norm(g["name_zh"]) == k]
+    return hits[0] if len(hits) == 1 else None
+
+
 anchors = [p for p in players if p.get("類型") == core.TYPE_ANCHOR]
 anchor_labels = [""] + [f"{int(p['號碼']):02d} - {p['姓名']} ({int(p['等級分'])})" for p in
                         sorted(anchors, key=lambda p: -int(p["等級分"]))]
@@ -89,26 +111,29 @@ opp_choice = {}
 if pending_names:
     st.markdown("### 👤 名單裡沒有的對手")
     st.caption(
-        "國內選手預設「新增為對手」，起始分由資料庫回推；外國選手資料不足，"
-        "請選一個代號（例如三千五星中國），或略過這盤。"
+        f"國內選手預設「新增為對手」，起始分由資料庫回推。外國選手預設「外籍固定分」：用本名加入名單，"
+        f"分數＝goratings 本人分數＋{GR_OFF}（我們和 goratings 的差距，{len(_gr_pairs)} 位台灣選手的中位數），"
+        "之後固定不動，只有我們隊員加減分。goratings 找不到的人預設略過，請告訴 Claude 是誰。"
     )
     rows = []
     for n in sorted(pending_names, key=lambda x: -new_opps[x]["資料庫盤數"]):
         info = new_opps[n]
         domestic = info["國內"] and info["建議分數"] is not None
+        g = None if domestic else gr_match(n)
         rows.append({
             "姓名": n,
             "資料庫盤數": info["資料庫盤數"],
-            "處理方式": "新增為對手" if domestic else "略過",
-            "起始分": info["建議分數"] if info["建議分數"] is not None else 3000,
+            "處理方式": "新增為對手" if domestic else ("外籍固定分" if g else "略過"),
+            "起始分": (info["建議分數"] if domestic else (int(g["rating"]) + GR_OFF if g else 3000)),
+            "goratings": f"{gr.CC_NAME.get(g['cc'], '')} {g['rating']}" if g else "",
             "對應代號": "",
         })
     opp_df = st.data_editor(
         pd.DataFrame(rows), hide_index=True, use_container_width=True, key="imp_opps",
-        disabled=["姓名", "資料庫盤數"],
+        disabled=["姓名", "資料庫盤數", "goratings"],
         column_config={
             "處理方式": st.column_config.SelectboxColumn(
-                options=["新增為對手", "對應到代號", "略過"], required=True),
+                options=["新增為對手", "外籍固定分", "對應到代號", "略過"], required=True),
             "起始分": st.column_config.NumberColumn(step=10, help="新增為對手時使用"),
             "對應代號": st.column_config.SelectboxColumn(options=anchor_labels,
                                                     help="處理方式選「對應到代號」時使用"),
@@ -120,7 +145,7 @@ if pending_names:
 def resolvable(c) -> bool:
     for n in c["missing"]:
         ch = opp_choice.get(n, {})
-        if ch.get("處理方式") == "新增為對手":
+        if ch.get("處理方式") in ("新增為對手", "外籍固定分"):
             continue
         if ch.get("處理方式") == "對應到代號" and ch.get("對應代號"):
             continue
@@ -166,6 +191,12 @@ if st.button("⚡ 結算勾選的對局", type="primary", use_container_width=Tr
                                 + ("" if int(ch["起始分"]) == new_opps[n]["建議分數"] else f"｜教練改為 {int(ch['起始分'])}"))}
                   for n, ch in opp_choice.items()
                   if ch["處理方式"] == "新增為對手" and any(n in c["missing"] for c in todo)]
+        to_add += [{"姓名": n, "等級分": int(ch["起始分"]), "類型": core.TYPE_ANCHOR, "隊別": "",
+                    "定分依據": f"外籍固定分：goratings {ch.get('goratings', '')}＋校正 {GR_OFF}（{date.today().isoformat()}）"
+                                + ("" if not ch.get("goratings") or int(ch["起始分"]) == int(str(ch["goratings"]).split()[-1]) + GR_OFF
+                                   else f"｜改為 {int(ch['起始分'])}")}
+                   for n, ch in opp_choice.items()
+                   if ch["處理方式"] == "外籍固定分" and any(n in c["missing"] for c in todo)]
         name_to_num = add_players(to_add)
     for n, ch in opp_choice.items():
         if ch["處理方式"] == "對應到代號" and ch.get("對應代號"):
