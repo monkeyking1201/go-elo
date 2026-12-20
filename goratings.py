@@ -5,6 +5,7 @@ goratings.org 對手查詢：抓排名表（中文＋英文名）、繁簡互通
 
 import re
 import difflib
+import unicodedata
 import statistics
 from html.parser import HTMLParser
 
@@ -29,9 +30,15 @@ def t2s(s: str) -> str:
     return _T2S.convert(s) if _T2S else s
 
 
+def fix_chars(s: str) -> str:
+    """韓國網站常用「相容漢字」（例如 李 U+F9E1、金 U+F90A），外觀一樣但編碼不同；
+    NFKC 轉回標準字（也把全形英數標點轉半形）"""
+    return unicodedata.normalize("NFKC", str(s))
+
+
 def norm(s: str) -> str:
-    """比對用：轉簡體、去空白標點、小寫"""
-    s = t2s(str(s)).lower()
+    """比對用：統一相容漢字、轉簡體、去空白標點、小寫"""
+    s = t2s(fix_chars(s)).lower()
     return re.sub(r"[\s\.\-·・'’()（）]", "", s)
 
 

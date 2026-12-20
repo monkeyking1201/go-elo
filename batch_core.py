@@ -4,11 +4,22 @@
 """
 
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 
 import goratings as gr
 
 DEFAULT_START = time(12, 0)
+TW = timezone(timedelta(hours=8))   # 比賽時間都是台灣時間；雲端伺服器是 UTC，一律換算
+
+
+def now_tw() -> datetime:
+    """台灣現在時間（不帶時區，方便跟「日期＋開賽時間」直接比）"""
+    return datetime.now(TW).replace(tzinfo=None)
+
+
+def _clean(raw: str) -> str:
+    """貼上的文字先統一字元（相容漢字→標準字），之後存進表的名字才對得上"""
+    return gr.fix_chars(raw).strip()
 
 
 def parse_date(s: str, today: date) -> date:
@@ -31,7 +42,7 @@ def parse_lines(text: str, today: date) -> list:
     """每行：日期｜賽事｜我方選手｜對手｜讀秒制(選填)｜開賽時間(選填)；分隔可用 | ｜ tab"""
     out = []
     for i, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+        line = _clean(raw)
         if not line or line.startswith("#"):
             continue
         parts = [p.strip() for p in re.split(r"[|｜\t]", line)]
@@ -63,7 +74,7 @@ NAT_CODE = {"台": "台灣", "中": "中國", "韓": "韓國", "日": "日本"}
 
 def split_manual(name: str):
     """「蕭正浩@台3300」→ ("蕭正浩", "台灣", 3300)：名單上找不到的人，手動給國籍與分數（例如 goratings 個人頁的最新分數）"""
-    m = re.match(r"^(.+?)@([台中韓日])(\d{4})$", str(name).strip())
+    m = re.match(r"^(.+?)@([台中韓日])(\d{4})$", gr.fix_chars(name).strip())
     if not m:
         return str(name).strip(), None, None
     return m.group(1).strip(), NAT_CODE[m.group(2)], int(m.group(3))
@@ -168,7 +179,7 @@ def parse_results(text: str, today: date) -> list:
     """賽果：每行「日期｜甲｜乙｜勝者姓名」（甲乙順序不拘）"""
     out = []
     for i, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+        line = _clean(raw)
         if not line or line.startswith("#"):
             continue
         parts = [p.strip() for p in re.split(r"[|｜\t]", line)]
@@ -231,3 +242,114 @@ def dedup_key(d: date, me: str, opp: str) -> str:
 
 def is_pre_game(d: date, start, now: datetime) -> bool:
     return now < datetime.combine(d, start or DEFAULT_START)
+
+
+# ─── 賽前修訂：還沒開賽、還沒賽果的盤，改 muse_prob／start_time／time_control 其中一格 ───────
+REV_FIELDS = ("muse_prob", "start_time", "time_control")
+REV_HDRS = ["修訂時間", "對局日期", "賽事", "甲方", "乙方", "欄位", "原值", "新值", "原因", "修訂者", "Matches列", "match_id"]
+
+
+def parse_revisions(text: str, today: date) -> list:
+    """每行：日期｜甲｜乙｜欄位｜新值｜原因｜修訂者(選填)。甲乙順序不拘（muse_prob 的新值是給「這一行的甲」的勝率）"""
+    out = []
+    for i, raw in enumerate(text.splitlines(), start=1):
+        line = _clean(raw)
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[|｜\t]", line)]
+        row = {"line": i, "raw": line, "error": ""}
+        out.append(row)
+        if len(parts) < 6 or not all(parts[:6]):
+            row["error"] = "欄位不足（要：日期｜甲｜乙｜欄位｜新值｜原因，原因不能空白）"
+            continue
+        try:
+            row["date"] = parse_date(parts[0], today)
+        except ValueError as e:
+            row["error"] = str(e)
+            continue
+        row["a"], row["b"], row["field"], val, row["reason"] = parts[1], parts[2], parts[3].lower(), parts[4], parts[5]
+        row["by"] = parts[6] if len(parts) > 6 and parts[6] else "App 賽前修訂"
+        if row["field"] not in REV_FIELDS:
+            row["error"] = f"欄位「{parts[3]}」只能是 {'、'.join(REV_FIELDS)}"
+        elif row["field"] == "muse_prob":
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)%?", val)
+            if not m or not 0 <= float(m.group(1)) <= 100:
+                row["error"] = f"muse_prob 新值「{val}」要是 0–100 的數字"
+            else:
+                row["value"] = float(m.group(1))
+        elif row["field"] == "start_time":
+            t = parse_time(val)
+            if not t:
+                row["error"] = f"start_time 新值「{val}」要寫成 時:分，例如 10:00"
+            else:
+                row["value"] = t.strftime("%H:%M")
+        else:
+            row["value"] = val
+    return out
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def plan_revisions(revs: list, matches: list, now: datetime) -> list:
+    """
+    對上預測表：同日、兩人相同（順序不拘、繁簡與相容漢字都統一）、而且只對到一盤。
+    已有賽果、已過開賽時間（台灣時間）的不改。甲乙跟表上相反時，muse_prob 換成 100−新值。
+    matches 每列要有 id、date、taiwan_name、opp_name、actual_result、start_time、muse_prob、time_control、_row。
+    回傳 [{line, ok, note, match_id, row, field, old, new, ...}]
+    """
+    out, seen = [], {}
+    for r in revs:
+        item = {"line": r["line"], "ok": False, "note": "", "match_id": "", "row": "", "field": r.get("field", ""),
+                "old": "", "new": "", "reason": r.get("reason", ""), "by": r.get("by", ""),
+                "date": r["date"].isoformat() if r.get("date") else "", "event": "", "a": "", "b": ""}
+        out.append(item)
+        if r["error"]:
+            item["note"] = "⚠️ " + r["error"]
+            continue
+        pair = {gr.norm(r["a"]), gr.norm(r["b"])}
+        cands = [m for m in matches if str(m.get("date", ""))[:10] == item["date"]
+                 and {gr.norm(m["taiwan_name"]), gr.norm(m["opp_name"])} == pair]
+        if len(cands) != 1:
+            item["note"] = "⚠️ 預測表沒有這盤（同日同兩人）" if not cands else f"⚠️ 對到 {len(cands)} 盤，請手動改"
+            continue
+        m = cands[0]
+        item.update(match_id=m["id"], row=m.get("_row", ""), event=m.get("event", ""),
+                    a=m["taiwan_name"], b=m["opp_name"])
+        key = (m["id"], r["field"])
+        if key in seen:
+            item["note"] = f"⚠️ 跟第 {seen[key]} 行改同一格，只能留一行"
+            continue
+        seen[key] = r["line"]
+        if m.get("actual_result"):
+            item["note"] = "⚠️ 已經有賽果，不能改"
+            continue
+        start = parse_time(str(m.get("start_time") or "")) or DEFAULT_START
+        if now >= datetime.combine(r["date"], start):
+            item["note"] = f"⚠️ 已過開賽時間 {start.strftime('%H:%M')}（台灣時間），不能改"
+            continue
+        swapped = gr.norm(r["a"]) != gr.norm(m["taiwan_name"])
+        new = r["value"]
+        if r["field"] == "muse_prob" and swapped:
+            new = round(100 - new, 1)
+        old = m.get(r["field"])
+        old = "" if old is None else old
+        if r["field"] == "muse_prob":
+            new = int(new) if float(new).is_integer() else new
+            o = _num(old)
+            old = ("" if o is None else (int(o) if o.is_integer() else o))
+            same = o is not None and abs(o - float(new)) < 1e-9
+        else:
+            same = str(old).strip() == str(new)
+        item.update(old=old, new=new)
+        if same:
+            item["note"] = "— 新值跟原值一樣，不用改"
+            continue
+        item["ok"] = True
+        item["note"] = (f"✅ {m['taiwan_name']} vs {m['opp_name']}：{r['field']} {old if old != '' else '（空）'} → {new}"
+                        + ("（甲乙順序跟表上相反，已換成 100−新值）" if swapped and r["field"] == "muse_prob" else ""))
+    return out
