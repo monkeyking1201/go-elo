@@ -2,7 +2,7 @@
 勝負預測系統 — Elo 勝率分析與對局追蹤（Google Sheets 版）
 """
 
-import os, uuid, time
+import os, uuid, time, math
 from datetime import date, datetime
 
 import streamlit as st
@@ -922,8 +922,11 @@ with tab_stats:
         else:
             y = common["y"].values
             br = {lbl: float((((common[c] / 100) - y) ** 2).mean()) for lbl, c in WHO}
-            err = pd.DataFrame({lbl: (common[c] / 100 - y).abs() for lbl, c in WHO})
-            closest = err.idxmin(axis=1).value_counts()
+            err = pd.DataFrame({lbl: (common[c] / 100 - y).abs() for lbl, c in WHO}).round(6)
+            _best = err.eq(err.min(axis=1), axis=0)            # 每盤誤差最小的是誰（可能不只一位）
+            _solo = _best.sum(axis=1) == 1                    # 只有一位最接近才算給他；平手不算給任何人
+            closest = _best[_solo].idxmax(axis=1).value_counts()
+            n_tie = int((~_solo).sum())
             ranking = sorted(br, key=br.get)
             cols = st.columns(len(WHO))
             for i, lbl in enumerate(ranking):
@@ -932,6 +935,7 @@ with tab_stats:
                 cols[i].caption(f"最接近答案 {int(closest.get(lbl, 0))} 次")
             n = len(common)
             st.caption(f"三方都有賽前預測的 {n} 盤。Brier 越低越準。"
+                       + (f"「最接近答案」只算單獨最接近的盤；有 {n_tie} 盤兩方以上一樣接近（多半是 Claude 找不到選手、直接用 Elo 的數字），不算給任何人。" if n_tie else "")
                        + ("盤數還很少，只看得出方向，不能下結論；我們事先約定 1,000 盤（或差距在統計上確定）才算定案。" if n < 1000 else ""))
             with st.expander("詳細數字（含兩種平均、Log loss、命中率）"):
                 def _score(p, yy):
@@ -1168,26 +1172,35 @@ with tab_stats:
                 t2_html += "</tbody></table></div>"
                 st.html(t2_html)
 
-        # ── 近期明細 ──
+        # ── 近期明細（含觀察組；三方各自標對錯）──
         st.markdown("### 近期對局明細（最近 20 筆）")
-        recent = sorted(completed, key=lambda x: x["date"], reverse=True)[:20]
+        recent = sorted(completed_all, key=lambda x: (str(x["date"]), str(x.get("start_time", ""))), reverse=True)[:20]
+        def _mark(p, tw_won):
+            if p is None or (isinstance(p, float) and math.isnan(p)):
+                return "—"
+            if abs(p - 50) < 1e-9:
+                return f"{p:g}% ➖"
+            return f"{p:g}% " + ("✅" if (p > 50) == tw_won else "❌")
         r_html = TABLE_CSS + '<div class="ptbl-wrap"><table class="ptbl"><thead><tr>'
-        for col in ["日期","賽事","台灣選手","對手","系統勝率","我押","結果"]:
-            r_html += f'<th{"" if col in ["日期","賽事","台灣選手","對手"] else " class=c"}>{col}</th>'
+        for col in ["日期","賽事","甲方","乙方","勝者","📐 Elo","🤖 Claude","🧚 Muse"]:
+            r_html += f'<th{"" if col in ["日期","賽事","甲方","乙方"] else " class=c"}>{col}</th>'
         r_html += "</tr></thead><tbody>"
         for i,m in enumerate(recent):
             bg     = "#fff" if i%2==0 else "#f3f6fd"
-            res    = m["actual_result"]
-            sys_ok = (m["system_win_prob"]>50) == (res=="台灣選手勝")
-            my_ok  = None if m["my_prediction"] not in ("台灣選手勝", "對手勝") else (m["my_prediction"]=="台灣選手勝") == (res=="台灣選手勝")
-            badge  = '<span class="badge-win">台灣勝</span>' if res=="台灣選手勝" else '<span class="badge-lose">對手勝</span>'
-            r_html += (f'<tr style="background:{bg}"><td>{m["date"]}</td><td>{m["event"]}</td>'
-                       f'<td>{m["taiwan_name"]}</td><td>{m["opp_name"]} ({m["opp_nationality"]})</td>'
-                       f'<td class="c">{m["system_win_prob"]}% {"✅" if sys_ok else "❌"}</td>'
-                       f'<td class="c">{("五五" if m["my_prediction"] == "五五波" else "—") if my_ok is None else ("台灣" if m["my_prediction"]=="台灣選手勝" else "對手")} {"" if my_ok is None else ("✅" if my_ok else "❌")}</td>'
-                       f'<td class="c">{badge}</td></tr>')
+            tw_won = m["actual_result"] == "台灣選手勝"
+            obs    = m.get("category") == "觀察"
+            nat    = f' ({m["opp_nationality"]})' if m.get("opp_nationality") and m.get("opp_nationality") != "台灣" else ""
+            winner = m["taiwan_name"] if tw_won else m["opp_name"]
+            badge  = (f'<span class="badge-win">{winner}</span>' if (tw_won and not obs)
+                      else f'<span class="badge-lose">{winner}</span>' if not obs else f'<b>{winner}</b>')
+            r_html += (f'<tr style="background:{bg}"><td>{str(m["date"])[:10]}</td><td>{m["event"]}{"（觀察）" if obs else ""}</td>'
+                       f'<td>{m["taiwan_name"]}</td><td>{m["opp_name"]}{nat}</td><td class="c">{badge}</td>'
+                       f'<td class="c">{_mark(m["system_win_prob"], tw_won)}</td>'
+                       f'<td class="c">{_mark(claude_eff(m), tw_won)}</td>'
+                       f'<td class="c">{_mark(m.get("muse_prob"), tw_won)}</td></tr>')
         r_html += "</tbody></table></div>"
         st.html(r_html)
+        st.caption("勝率都是甲方贏的機率；✅＝看好的一方贏了，❌＝看錯，➖＝剛好五五波。綠色＝台灣選手贏、紅色＝對手贏，觀察組（兩邊都是外國選手）勝者用粗體。")
 
         st.markdown("---")
         export_cols = ["date","event","taiwan_name","taiwan_rating","opp_name","opp_nationality",
