@@ -144,7 +144,8 @@ def load_matches():
     ensure_col(ws, "taiwan_birth_year")
     ensure_col(ws, "opp_birth_year")
     rows = api_retry(ws.get_all_records)
-    for r in rows:
+    for i, r in enumerate(rows):
+        r["_row"] = i + 2                                  # 試算表列號（標題是第 1 列）；修訂紀錄用
         r["opp_is_estimate"]   = str(r.get("opp_is_estimate","")).upper() == "TRUE"
         r["actual_result"]     = r["actual_result"] if r.get("actual_result") else None
         for k in ["taiwan_rating","opp_rating"]:
@@ -305,6 +306,46 @@ def fill_match_result(match_id, result):
             api_retry(ws.update_cell, i + 1, col, result)
             st.cache_data.clear()
             return
+
+@st.cache_data(ttl=30)
+def load_revisions():
+    """修訂紀錄 → {match_id 或 "row:列號": [修訂過的欄位…]}。工作表還沒建就回空的"""
+    try:
+        ws = open_ss().worksheet("修訂紀錄")
+    except gspread.WorksheetNotFound:
+        return {}
+    out = {}
+    for r in api_retry(ws.get_all_records):
+        key = str(r.get("match_id") or "").strip() or (f"row:{r.get('Matches列')}" if str(r.get("Matches列", "")).strip() else "")
+        if key:
+            f = str(r.get("欄位", "")).strip()
+            out.setdefault(key, [])
+            if f and f not in out[key]:
+                out[key].append(f)
+    return out
+
+
+def save_revisions(items):
+    """賽前修訂：Matches 只改那幾格（一次 batch_update），再把每筆寫進「修訂紀錄」（一次 append_rows）"""
+    ws = get_ws("Matches", MATCH_HDRS[:17])
+    hdrs = ensure_cols(ws, MATCH_HDRS)
+    ids = api_retry(ws.col_values, 1)
+    stamp = bc.now_tw().strftime("%Y-%m-%d %H:%M")
+    data, logs = [], []
+    for it in items:
+        if it["match_id"] not in ids:
+            raise RuntimeError(f"預測表找不到這盤（id {it['match_id']}），可能剛被改過，請重新整理再試")
+        row = ids.index(it["match_id"]) + 1
+        data.append({"range": gspread.utils.rowcol_to_a1(row, hdrs.index(it["field"]) + 1), "values": [[it["new"]]]})
+        logs.append([stamp, it["date"], it["event"], it["a"], it["b"], it["field"], it["old"], it["new"],
+                     it["reason"], it["by"], row, it["match_id"]])
+    api_retry(ws.batch_update, data, value_input_option="RAW")
+    lw = get_ws("修訂紀錄", bc.REV_HDRS)
+    lh = ensure_cols(lw, bc.REV_HDRS)
+    api_retry(lw.append_rows, [[dict(zip(bc.REV_HDRS, l)).get(h, "") for h in lh] for l in logs], value_input_option="RAW")
+    _clear_data_caches()
+    load_revisions.clear()
+
 
 def save_settings(c1, c2):
     ws = get_ws("PredSettings", SETTINGS_HDRS)
@@ -479,8 +520,12 @@ tab_upcoming, tab_new, tab_batch, tab_pending, tab_stats, tab_opps, tab_cfg = st
 # ═══════════════════════════════════════════════════════════════════════════════
 with tab_upcoming:
     st.markdown("#### 🔮 賽前預測")
-    _today = date.today().isoformat()
+    _today = bc.now_tw().date().isoformat()
     _up = [m for m in matches if m["actual_result"] is None and str(m.get("date", ""))[:10] >= _today]
+    try:
+        _revs = load_revisions()
+    except Exception:
+        _revs = {}
     if not _up:
         st.info("目前沒有即將開賽、已鎖定預測的對局。每晚 21:31 排程會把隔天的對局送進來。")
     else:
@@ -502,10 +547,13 @@ with tab_upcoming:
                 "📐 Elo": _pct(elo), "🤖 Claude": _pct(cl), "🧚 Muse": _pct(mu),
                 "看好": (m["taiwan_name"] if sum(vals) / len(vals) >= 50 else m["opp_name"]) if vals else "",
                 "分歧": f"{max(vals) - min(vals):.0f}" if len(vals) > 1 else "",
+                "賽前修訂": ("✏️ " + "、".join(_revs.get(m["id"], []) or _revs.get(f"row:{m.get('_row')}", [])))
+                            if (_revs.get(m["id"]) or _revs.get(f"row:{m.get('_row')}")) else "",
             })
         st.dataframe(pd.DataFrame(rows_up), hide_index=True, use_container_width=True)
         st.caption("勝率都是「甲方」贏的機率；有台灣選手的盤，甲方就是台灣選手。「分歧」＝三方最高和最低差幾個百分點，越大代表大家看法越不同。"
-                   "賽前鎖定後不會再改；賽後對答案的成績在「📊 統計」最上面。")
+                   "賽前鎖定後只能在開賽前用「📥 批次新增 → ✏️ 賽前修訂」改，改過的標 ✏️，原值記在試算表「修訂紀錄」；"
+                   "賽後對答案的成績在「📊 統計」最上面。")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Tab：批次新增（每日排程助手送賽程用；教練也可以貼）
@@ -522,11 +570,11 @@ with tab_batch:
     if batch_text.strip():
         _gp, _gd, _gb = load_goratings()
         corr, corr_pairs = gr.team_offset(_gp, df_players.to_dict("records"))
-        rows = bc.parse_lines(batch_text, date.today())
+        rows = bc.parse_lines(batch_text, bc.now_tw().date())
         rows = bc.resolve(rows, df_players.to_dict("records"), opponents, _gp, corr)
         existing = {bc.dedup_key(date.fromisoformat(str(m["date"])[:10]), m["taiwan_name"], m["opp_name"])
                     for m in matches if str(m.get("date", ""))[:10]}
-        now = datetime.now()
+        now = bc.now_tw()          # 台灣時間（伺服器是 UTC）
         preview = []
         for r in rows:
             if not r["error"] and bc.dedup_key(r["date"], r["me_name"], r["opp_name"]) in existing:
@@ -590,7 +638,7 @@ with tab_batch:
     st.caption("每行一盤：日期｜甲｜乙｜勝者姓名（甲乙順序不拘）。只填預測表裡還沒有結果、同一天同兩人唯一對上的盤；對不上的列出來不填。")
     res_text = st.text_area("賽果", key="batch_res_text", height=120, placeholder="2026-12-15｜一力遼｜井山裕太｜一力遼")
     if res_text.strip():
-        res_rows = bc.parse_results(res_text, date.today())
+        res_rows = bc.parse_results(res_text, bc.now_tw().date())
         plan = bc.match_results(res_rows, matches)
         st.dataframe(pd.DataFrame([{"行": x["line"], "狀態": x["note"]} for x in plan]), hide_index=True, use_container_width=True)
         todo = [x for x in plan if x["match_id"]]
@@ -600,6 +648,32 @@ with tab_batch:
             st.session_state.pop("batch_res_text", None)
             st.session_state["batch_res_msg"] = f"✅ 已填入 {len(todo)} 盤結果"
             st.rerun()
+
+    # ── 賽前修訂（開賽前改 Muse 勝率、開賽時間、讀秒；只改那一格，原值記到「修訂紀錄」）──
+    st.divider()
+    st.markdown("#### ✏️ 賽前修訂")
+    if "batch_rev_msg" in st.session_state:
+        st.success(st.session_state.pop("batch_rev_msg"))
+    st.caption("每行一盤：日期｜甲｜乙｜欄位｜新值｜原因｜修訂者（選填）。欄位只能是 muse_prob、start_time、time_control。"
+               "只改還沒有賽果、還沒到開賽時間（台灣時間）的盤；甲乙順序不拘，跟表上相反時 muse_prob 會自動換成 100−新值。"
+               "先看預覽，按 ✅ 才存：只改那一格，同時在「修訂紀錄」加一列（原值、新值、時間）。")
+    rev_text = st.text_area("修訂", key="batch_rev_text", height=120,
+                            placeholder="2026-12-21｜楊昕潔｜陳威廷｜muse_prob｜45｜查棋士研究室近況後修訂\n"
+                                        "2026-12-21｜陳映嘉｜盧鈺樺｜start_time｜13:00｜賽程改期")
+    if rev_text.strip():
+        rev_plan = bc.plan_revisions(bc.parse_revisions(rev_text, bc.now_tw().date()), matches, bc.now_tw())
+        st.dataframe(pd.DataFrame([{"行": x["line"], "狀態": x["note"], "原因": x["reason"]} for x in rev_plan]),
+                     hide_index=True, use_container_width=True)
+        rev_ok = [x for x in rev_plan if x["ok"]]
+        if rev_ok and st.button(f"✅ 存這 {len(rev_ok)} 筆修訂", type="primary", key="btn_batch_rev"):
+            try:
+                save_revisions(rev_ok)
+            except Exception as e:
+                st.error(f"❌ 沒有存成功：{e}")
+            else:
+                st.session_state.pop("batch_rev_text", None)
+                st.session_state["batch_rev_msg"] = f"✅ 已修訂 {len(rev_ok)} 格，原值已記到「修訂紀錄」"
+                st.rerun()
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Tab 1：新增對局
@@ -739,14 +813,14 @@ with tab_new:
 
         st.markdown("### 📋 對局資料")
         mc1, mc2, mc3 = st.columns(3)
-        with mc1: match_date  = st.date_input("日期", value=date.today(), key="match_date")
+        with mc1: match_date  = st.date_input("日期", value=bc.now_tw().date(), key="match_date")
         with mc2: match_event = st.text_input("賽事名稱", placeholder="例：三星杯預選", key="match_event")
         with mc3: time_ctrl   = st.selectbox("用時制度", ["慢棋","快棋","超快棋"], key="time_ctrl")
         conf = st.select_slider("📌 我的預測（台灣選手勝率）", options=[v for v, _ in CONF_LEVELS], value=50,
                                 format_func=lambda v: f"{dict(CONF_LEVELS)[v]}（{v}%）", key="my_conf")
         my_pred = "台灣選手勝" if conf > 50 else ("對手勝" if conf < 50 else "五五波")
         start_t = st.time_input("開賽時間", value=datetime.strptime("10:00", "%H:%M").time(), step=1800, key="start_t")
-        is_pre = datetime.now() < datetime.combine(match_date, start_t)
+        is_pre = bc.now_tw() < datetime.combine(match_date, start_t)
         if not is_pre:
             st.warning("已經過了開賽時間：這筆會標成「賽後補登」，不列入三方比較（避免知道結果後才預測）。")
         st.caption("存檔後預測就鎖定，系統會記下存檔時間，之後不能修改。")
@@ -775,9 +849,9 @@ with tab_new:
                     "my_prob": conf,
                     "pre_game": str(is_pre).upper(),
                     "start_time": start_t.strftime("%H:%M"),
-                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "created_at": bc.now_tw().strftime("%Y-%m-%d %H:%M"),
                     "claude_prob": _cp[0], "model_version": _cp[1],
-                    "locked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "locked_at": bc.now_tw().strftime("%Y-%m-%d %H:%M:%S"),
                     "taiwan_birth_year": tw_by if tw_by > 0 else "",
                     "opp_birth_year": opp_data.get("birth_year") or "",
                 }
@@ -1140,12 +1214,9 @@ with tab_opps:
                 with ec1:
                     new_r = st.number_input("等級分", value=int(o["rating"]), step=10, key=f"or_{i}")
                 with ec2:
-                    nat_opts = ["中國","韓國","日本","台灣","其他"]
-                    _nat = o.get("nationality") or "其他"
-                    if _nat not in nat_opts:
-                        nat_opts.append(_nat)
+                    nat_opts = ["中國","韓國","日本","其他"]
                     new_nat = st.selectbox("國籍", nat_opts,
-                                           index=nat_opts.index(_nat),
+                                           index=nat_opts.index(o.get("nationality","其他")),
                                            key=f"onat_{i}")
                 with ec3:
                     new_by2 = st.number_input("出生年份", 1960, 2015,
