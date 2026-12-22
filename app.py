@@ -272,9 +272,9 @@ def check_circuit_breaker(matches: pd.DataFrame):
         return alerts
 
     # 指標1：單場爆冷失分（K=16：單場扣分＝16×自己的預期勝率；−12＝被看好 75%、約輸給低 190 分的人）
-    worst = matches["分數變化"].min()
+    worst = matches["分數變化"].tail(10).min()            # 只看最近 10 盤（跟「近期對局」同一段），舊的爆冷不會一直亮
     if worst <= -12:
-        alerts.append(("🔴", "爆冷熔斷", f"曾單場失分 {worst} 分（閾值 −12，被看好七成五以上卻輸）"))
+        alerts.append(("🔴", "爆冷熔斷", f"最近 10 盤內單場失分 {worst} 分（閾值 −12，被看好七成五以上卻輸）"))
 
     # 指標2：近7天累計失分（有時間戳才算；一般輸一盤約扣 8 分 → −24≈淨輸 3 盤、−16≈淨輸 2 盤）
     timed = matches[matches["時間"] != "—"].copy()
