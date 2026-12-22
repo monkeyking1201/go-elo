@@ -142,6 +142,18 @@ def history_index(hist_rows: list):
     return imported, manual
 
 
+def loose_key(d, b, w, win):
+    return (d.isoformat() if hasattr(d, "isoformat") else str(d)[:10], frozenset((str(b), str(w))), str(win))
+
+
+def loose_key_from_key(k: str):
+    """匯入鍵「日期|黑|白|賽名|階段|勝X(#2)」→ 寬鬆鍵；看不懂就回 None"""
+    parts = k.split("|")
+    if len(parts) < 6 or not parts[5].startswith("勝"):
+        return None
+    return loose_key(parts[0], parts[1], parts[2], parts[5][1:].split("#")[0])
+
+
 def match_manual(g, loser, by_name, manual, used):
     """
     找一列「還沒被配對過」的舊式手動紀錄對應這盤，找到就標記用掉（一對一）。
@@ -195,6 +207,14 @@ def build_candidates(df: pd.DataFrame, players: list, hist_rows: list,
     a, b, pts = fit_scale(players, R, N)
     imported, manual = history_index(hist_rows)
 
+    # 寬鬆比對：同一天、同兩人、同勝者就算同一盤（黑白、賽名、階段寫法不同也認得；
+    # 例如交流賽先從預測表結算、之後行政人員又上傳到成績查詢）
+    loose = {}
+    for k in imported:
+        lk = loose_key_from_key(k)
+        if lk:
+            loose[lk] = loose.get(lk, 0) + 1
+
     cands, new_opps = [], {}
     used = set()   # 已被配對掉的手動列（一對一，Muse 稽核意見）
     for g in df[df["date"] >= cutoff].to_dict("records"):
@@ -212,8 +232,14 @@ def build_candidates(df: pd.DataFrame, players: list, hist_rows: list,
                     "國內": g["c1"] != "國際" or n_db >= MIN_DB_GAMES,
                 }
         status = "新"
+        lk = loose_key(g["date"], g["b"], g["w"], g["win"])
         if g["key"] in imported:
             status = "已匯入"
+            if loose.get(lk):
+                loose[lk] -= 1
+        elif loose.get(lk):
+            status = "已匯入"
+            loose[lk] -= 1
         else:
             hit = match_manual(g, loser, by_name, manual, used)
             if hit == "強":
