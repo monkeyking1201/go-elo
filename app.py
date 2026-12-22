@@ -271,20 +271,20 @@ def check_circuit_breaker(matches: pd.DataFrame):
     if matches.empty:
         return alerts
 
-    # 指標1：單場爆冷失分 > 25
+    # 指標1：單場爆冷失分（K=16：單場扣分＝16×自己的預期勝率；−12＝被看好 75%、約輸給低 190 分的人）
     worst = matches["分數變化"].min()
-    if worst <= -25:
-        alerts.append(("🔴", "爆冷熔斷", f"曾單場失分 {worst} 分（閾值 −25）"))
+    if worst <= -12:
+        alerts.append(("🔴", "爆冷熔斷", f"曾單場失分 {worst} 分（閾值 −12，被看好七成五以上卻輸）"))
 
-    # 指標2：近7天累計失分 > 40（有時間戳才算）
+    # 指標2：近7天累計失分（有時間戳才算；一般輸一盤約扣 8 分 → −24≈淨輸 3 盤、−16≈淨輸 2 盤）
     timed = matches[matches["時間"] != "—"].copy()
     if not timed.empty:
         cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
         recent7 = timed[timed["時間"] >= cutoff]
         net7 = recent7["分數變化"].sum()
-        if net7 <= -40:
-            alerts.append(("🔴", "週度失血", f"近 7 天累計失分 {net7} 分（閾值 −40）"))
-        elif net7 <= -20:
+        if net7 <= -24:
+            alerts.append(("🔴", "週度失血", f"近 7 天累計失分 {net7} 分（閾值 −24）"))
+        elif net7 <= -16:
             alerts.append(("🟡", "週度預警", f"近 7 天累計失分 {net7} 分"))
 
     # 指標3：目前連敗數
