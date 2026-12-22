@@ -240,20 +240,20 @@ def load_history() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def get_player_matches(player_num: int, df_hist: pd.DataFrame) -> pd.DataFrame:
-    """取得某選手所有對局，並計算分數變化"""
+def get_player_matches(player_num: int, df_hist: pd.DataFrame, anchor: bool = False) -> pd.DataFrame:
+    """取得某選手所有對局，並計算分數變化。
+    跟結算用同一個公式：贏家加 elo_delta(勝者舊分, 敗者舊分)，輸家扣同樣的分數；代號（固定分）一律 0。"""
     records = []
     for _, row in df_hist.iterrows():
         if row["勝者號碼"] == player_num:
-            r_self, r_opp = row["勝者舊分"], row["敗者舊分"]
+            r_opp = row["敗者舊分"]
             opp_name, result = row["敗者姓名"], "勝"
         elif row["敗者號碼"] == player_num:
-            r_self, r_opp = row["敗者舊分"], row["勝者舊分"]
+            r_opp = row["勝者舊分"]
             opp_name, result = row["勝者姓名"], "敗"
         else:
             continue
-        e_w = 1 / (1 + 10 ** ((r_opp - r_self) / 400))
-        delta = round(16 * (1 - e_w))
+        delta = 0 if anchor else core.elo_delta(int(row["勝者舊分"]), int(row["敗者舊分"]))
         change = delta if result == "勝" else -delta
         records.append({
             "時間": row["時間"],
@@ -656,7 +656,8 @@ else:
             if df_hist.empty:
                 st.info("尚無對局紀錄")
             else:
-                matches = get_player_matches(player_num, df_hist)
+                matches = get_player_matches(player_num, df_hist,
+                                             anchor=TYPE_BY_NUM.get(player_num) == core.TYPE_ANCHOR)
                 if matches.empty:
                     st.info(f"{player_name} 尚無對局紀錄")
                 else:
